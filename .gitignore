@@ -1,0 +1,21 @@
+# Build & dependencies
+build/
+node_modules/
+
+# Environment
+.env
+
+# Uploads & generated data
+storage/upload/
+storage/uploads/
+*.csv
+*.xlsx
+
+# Specific known large files
+output.json
+
+# Package lock (optional – keep if needed)
+package-lock.json
+
+# OS files
+.DS_Store

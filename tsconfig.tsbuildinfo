@@ -1,0 +1,12 @@
+{
+    "root": [
+        "./src/types.d.ts",
+        "./src/index.ts",
+        "./src/server.ts",
+        "./src/controllers/reconConfigController.ts",
+        "./src/validations/reconConfig.validation.ts",
+        "./src/config/config.json",
+        "./src/database/sequelize.json"
+    ],
+    "version": "5.6.3"
+}

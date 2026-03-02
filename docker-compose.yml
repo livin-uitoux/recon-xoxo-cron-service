@@ -1,0 +1,9 @@
+services:
+  reconXoxoCronService:
+    build:
+      context: ./
+      dockerfile: Dockerfile
+    image: acrreconregistry.azurecr.io/recon-xoxo-cron-service:v3
+    container_name: reconXoxoCronService
+    ports:
+       - "4005:4005"

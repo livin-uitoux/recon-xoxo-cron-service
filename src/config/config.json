@@ -1,0 +1,29 @@
+{
+    "creds": {
+        "app-id": "recon-xoxo-engine",
+        "api-key": "test"
+    },
+    "reconXoxoEngine": {
+        "host": "http://localhost",
+        "version": "api/v1",
+        "port": "4002",
+        "app-id": "recon-xoxo-engine",
+        "api-key": "test",
+        "serviceAccess": {
+            "user": "user"
+        }, 
+        "endpoint": {
+            "productList": "productList"
+        }
+    },
+    "masterCoreService": {
+        "version": "api/v1",
+        "port": "4001",
+        "serviceAccess": {
+            "user": "user"
+        },
+        "endpoint": {
+            "userList": "userList"
+        }
+    }
+}
