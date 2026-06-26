@@ -152,13 +152,20 @@ class TransactionReport {
           const finalSettlementDate = `${getDate} ${merchant.settlementDate.split(" ")[1]
             }`;
 
-          const amcKey = `${merchant.merchant_id}-${merchant.subBillerId}-${merchant.settlementDate}`
+          const vendorPart = (merchant.vendorId ?? merchant.vendor_id ?? "")
+            .toString()
+            .trim();
+          const amcKey = vendorPart
+            ? `${merchant.merchant_id}-${merchant.subBillerId}-${vendorPart}-${finalSettlementDate}`
+            : `${merchant.merchant_id}-${merchant.subBillerId}-${finalSettlementDate}`;
           // Check if an entry for this merchant and subBillerId on the same date already exists
           const existingEntry = merchantBulkInsertSub1.find(
             (entry: any) =>
               entry.settlementDate === finalSettlementDate &&
               entry.merchantId === merchant.merchant_id &&
-              entry.subBillerId === merchant.subBillerId
+              entry.subBillerId === merchant.subBillerId &&
+              (entry.vendorId ?? entry.vendor_id ?? "") ===
+              (merchant.vendorId ?? merchant.vendor_id ?? "")
           );
 
           if (existingEntry) {
@@ -186,7 +193,8 @@ class TransactionReport {
               fundingStatus: "unsettled",
               reconRunBy: userId ?? 1,
               reconId,
-              amcCodeMerAndSub: amcCodeGetMerAndSub[amcKey] ?? []
+              amcCodeMerAndSub: amcCodeGetMerAndSub[amcKey] ?? [],
+              vendorId: merchant.vendorId ?? merchant.vendor_id ?? "",
             });
           }
         }
@@ -208,7 +216,9 @@ class TransactionReport {
             (entry: any) =>
               entry.settlementDate == finalSettlementDate &&
               entry.merchantId == merchant.merchant_id &&
-              entry.subBillerId == merchant.subBillerId
+              entry.subBillerId == merchant.subBillerId &&
+              (entry.vendorId ?? entry.vendor_id ?? "") ===
+              (merchant.vendorId ?? merchant.vendor_id ?? "")
           );
 
 
@@ -236,6 +246,7 @@ class TransactionReport {
               monthYear: merchant.monthYear,
               merchantId: merchant.merchant_id ?? null,
               subBillerId: merchant.subBillerId,
+              vendorId: merchant.vendorId ?? merchant.vendor_id ?? "",
               settlementTat: merchant.settlementTat ?? null,
               merchantName: merchant.merchantName,
               subBillerName: merchant.subBillerName,
@@ -1081,13 +1092,16 @@ class TransactionReport {
       );
 
       const amcCodeMerAndSub = merchantBulkInsert.map((m: any) => JSON.stringify([m.amcCodeMerAndSub]))
+      const vendorIds = merchantBulkInsert.map((m: any) =>
+        String(m.vendorId ?? m.vendor_id ?? "").trim()
+      );
 
       const query = `
       INSERT INTO reportschema."fundingReport" 
       ("merchantId", "settlementDate", "settlementTat", "merchantName", 
        "noOfTransactions", "settlementAmount", "fundingStatus", "reconId", 
        "subBillerName", "subBillerId", "fundingVolume", "reconRunBy", "escrowId", 
-       "beneficiaryCode", "payment_type_short_name", "transMonthAndYear", 
+       "beneficiaryCode", "payment_type_short_name", "transMonthAndYear", "vendorId",
        "reconRecordDetails","amcCodeMerAndSub","createdAt", "updatedAt")  
       SELECT *, NOW(), NOW() FROM unnest(
         $1::int[], 
@@ -1106,16 +1120,17 @@ class TransactionReport {
         $14::text[],
         $15::text[],
         $16::text[],
-        $17::jsonb[],
-        $18::jsonb[]
+        $17::text[],
+        $18::jsonb[],
+        $19::jsonb[]
       ) AS t(
         "merchantId", "settlementDate", "settlementTat", "merchantName", 
         "noOfTransactions", "settlementAmount", "fundingStatus", "reconId", 
         "subBillerName", "subBillerId", "fundingVolume", "reconRunBy", "escrowId", 
-        "beneficiaryCode", "payment_type_short_name", "transMonthAndYear", 
+        "beneficiaryCode", "payment_type_short_name", "transMonthAndYear", "vendorId",
         "reconRecordDetails","amcCodeMerAndSub"
       )
-      ON CONFLICT ("merchantId", "subBillerId", "settlementDate", "fundingStatus", "payment_type_short_name") DO UPDATE
+      ON CONFLICT ("merchantId", "subBillerId", "settlementDate", "fundingStatus", "payment_type_short_name", "vendorId") DO UPDATE
       SET 
         "settlementTat" = EXCLUDED."settlementTat",
         "merchantName" = EXCLUDED."merchantName",
@@ -1157,6 +1172,7 @@ class TransactionReport {
         beneficiaryCode,
         product,
         monthYear,
+        vendorIds,
         reconRecordDetails, // 👈 the new field
         amcCodeMerAndSub
       ]);
@@ -1210,12 +1226,59 @@ class TransactionReport {
           continue;
         }
 
-        // Deduplicate
+        // Dedupe exact duplicates only; keep separate rows per vendorId (CPS-1427)
         const dedupedMap = new Map<string, MerchantSubData>();
+        const mergeSettlementRow = (
+          target: MerchantSubData,
+          incoming: MerchantSubData
+        ) => {
+          target.transactionVolume = String(
+            Number(target.transactionVolume ?? 0) +
+              Number(incoming.transactionVolume ?? 0)
+          );
+          target.acquirerFee =
+            (target.acquirerFee ?? 0) + (incoming.acquirerFee ?? 0);
+          target.acquirerValueExpected =
+            (target.acquirerValueExpected ?? 0) +
+            (incoming.acquirerValueExpected ?? 0);
+          target.camsPayFee =
+            (target.camsPayFee ?? 0) + (incoming.camsPayFee ?? 0);
+          target.settledTransactionValue =
+            (target.settledTransactionValue ?? 0) +
+            (incoming.settledTransactionValue ?? 0);
+          target.settledTransactionVolume =
+            (target.settledTransactionVolume ?? 0) +
+            (incoming.settledTransactionVolume ?? 0);
+          target.settlementValue =
+            (target.settlementValue ?? 0) + (incoming.settlementValue ?? 0);
+          target.expectedTransactionVolume =
+            (target.expectedTransactionVolume ?? 0) +
+            (incoming.expectedTransactionVolume ?? 0);
+          target.expectedTransactionValue =
+            (target.expectedTransactionValue ?? 0) +
+            (incoming.expectedTransactionValue ?? 0);
+          target.withoutPricingTotalAmount =
+            (target.withoutPricingTotalAmount ?? 0) +
+            (incoming.withoutPricingTotalAmount ?? 0);
+          target.camsPayCommercialFee =
+            (target.camsPayCommercialFee ?? 0) +
+            (incoming.camsPayCommercialFee ?? 0);
+          if (incoming.hasSplitSettlement === true) {
+            target.hasSplitSettlement = true;
+          }
+        };
         for (const item of batch) {
+          const vendorPart = String(
+            item.vendorId ?? item.vendor_id ?? ""
+          ).trim();
           const key = `${item.settlementDate}|${item.settlementStatus || "unsettled"
-            }|${item.merchantId}|${item.subBillerId}`;
-          if (!dedupedMap.has(key)) dedupedMap.set(key, item);
+            }|${item.merchantId}|${item.subBillerId}|${productName}|${vendorPart}`;
+          const existing = dedupedMap.get(key);
+          if (!existing) {
+            dedupedMap.set(key, { ...item, vendorId: vendorPart });
+            continue;
+          }
+          mergeSettlementRow(existing, item);
         }
         const dedupedBatch = Array.from(dedupedMap.values());
         // ✅ If today_settlement_status = 'Not yet started', remove rows with expectedTransactionVolume = 0
@@ -1293,6 +1356,9 @@ class TransactionReport {
           filteredBatch.map((m) => m.camsPayCommercialFee || 0),
           filteredBatch.map((m) =>
             m.hasSplitSettlement === true ? true : false
+          ),
+          filteredBatch.map((m) =>
+            String(m.vendorId ?? m.vendor_id ?? "").trim()
           )
         ];
 
@@ -1308,7 +1374,7 @@ class TransactionReport {
           "settlementValue", "settlementDate", "expectedTransactionVolume", 
           "expectedTransactionValue", "reconRunDate", "payment_type_short_name",
           "transMonthAndYear", "reconRecordDetails","today_settlement_status","without_pricing_total_amount",
-          "cams_pay_commercial_fee","hasSplitSettlement"
+          "cams_pay_commercial_fee","hasSplitSettlement","vendorId"
         ) 
         SELECT * FROM unnest(
           $1::text[], $2::int[], $3::int[], $4::int[], $5::text[], 
@@ -1317,9 +1383,9 @@ class TransactionReport {
           $13::text[], $14::text[], $15::text[], $16::text[],
           $17::numeric[], $18::numeric[], $19::text[], $20::numeric[],
           $21::timestamptz[], $22::numeric[], $23::numeric[], $24::timestamptz[],
-          $25::text[], $26::text[], $27::jsonb[],$28::text[], $29::numeric[],$30::numeric[],$31::boolean[]
+          $25::text[], $26::text[], $27::jsonb[],$28::text[], $29::numeric[],$30::numeric[],$31::boolean[],$32::text[]
         )
-        ON CONFLICT ("settlementDate","settlementStatus","merchantId", "subBillerId","payment_type_short_name") 
+        ON CONFLICT ("settlementDate","settlementStatus","merchantId", "subBillerId","payment_type_short_name","vendorId")  
         DO UPDATE SET 
           "reconId" = EXCLUDED."reconId",
           "merchantId" = EXCLUDED."merchantId",
@@ -1375,6 +1441,7 @@ class TransactionReport {
       }
     } catch (error: any) {
       console.error("❌ Bulk Insert Error:", error);
+      throw error;
     }
   };
 
