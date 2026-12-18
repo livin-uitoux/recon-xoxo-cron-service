@@ -8,7 +8,7 @@ import AzureRedis from "../../../services/redis";
 const nodemailer = require("nodemailer");
 import { generateFailureEmailTemplate } from "../../../services/mailService";
 import reconTaskCreate from "../../utils/taskCreate";
-import reconTaskCreateForDmo from "../reconTaskCreateControllerForDMO/index";
+import reconTaskCreateForDmo from "../upiOffline/index";
 import { createProfiler } from "../../../helpers/profilingHelper";
 
 // Client is auto-connected via createPgClient helper

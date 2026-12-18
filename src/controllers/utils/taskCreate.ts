@@ -16,7 +16,7 @@ import moment from "moment";
 
 import reportTransaction from "./transactionReport";
 import clientReport from "../../database/pgDatabaseForReport";
-import reconTaskCreateForDMO from '../cron/reconTaskCreateControllerForDMO/index'
+import reconTaskCreateForDMO from '../cron/upiOffline/index'
 const { Sequelize } = require("sequelize");
 import { groupTransactionsBySettlementDateBeforeTask, buildMerchantSubVendorTaskKey } from "../../helpers/reconPricingCalculate";
 
