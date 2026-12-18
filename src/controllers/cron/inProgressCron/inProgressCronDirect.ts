@@ -13,8 +13,21 @@ import { sendSuccessEmailWithCSV } from "../../../monitoring/sendEmail";
 
 const { Op } = require("sequelize");
 
-const daysOfIntervalNB = "3 days";
-const daysOfIntervalOther = "1 day";
+const daysOfIntervalNB = "7 days";
+const daysOfIntervalOther = "2 days";
+
+const toIstDay = (value: Date | string) =>
+    new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+    }).format(new Date(value));
+
+const addCalendarDays = (day: string, days: number) => {
+    const [year, month, date] = day.split("-").map(Number);
+    return new Date(Date.UTC(year, month - 1, date + days)).toISOString().slice(0, 10);
+};
 
 const emergencyEmail = JSON.parse(process.env.EMERGENCY_EMAIL1 || "[]");
 const checkColumnNameForInprogress: string[] = JSON.parse(process.env.CHECK_COLUMN_NAME_FOR_INPROGRESS || "[]")
@@ -44,15 +57,16 @@ class TransactionRefetchDirect {
     }
 
     private async run(req: any, res: any) {
+        const jobStarted = Date.now();
         try {
             console.log("🚀 InprogressToCaptured Direct job started");
 
             await this.execute(req, res);
 
-            console.log("✅ InprogressToCaptured Direct job completed");
+            console.log(`[Direct] JOB finished. Total time: ${Date.now() - jobStarted} ms`);
         } catch (err: any) {
-            console.error("❌ InprogressToCaptured Direct job failed:", err);
-            
+            console.error(`[Direct] JOB failed. Total time: ${Date.now() - jobStarted} ms`, err);
+
             // Send error email to prevent container crash
             try {
                 if (process.env.MODE !== 'DEV') {
@@ -233,6 +247,11 @@ class TransactionRefetchDirect {
               AND recon_status = 'QUEUE'
             `;
 
+                    const today = toIstDay(new Date());
+                    const windowDays = Number(String(interval).split(" ")[0]) || 2;
+                    const fromDay = addCalendarDays(today, -windowDays);
+                    const toDay = addCalendarDays(today, 1);
+
                     const query = `
           SELECT
             camspay_ref_no,
@@ -247,16 +266,20 @@ class TransactionRefetchDirect {
           WHERE ${condition}
               ${paymentTypeCondition}
               ${dateCondition}
+              AND created_date >= DATE '${fromDay} 00:00:00'
+              AND created_date < DATE '${toDay} 00:00:00'
               AND (created_date, camspay_ref_no) > ($1, $2)
               ${whereConditions.length ? `AND ${whereConditions.join(" AND ")}` : ""}
           ORDER BY created_date, camspay_ref_no
           LIMIT $3;
         `;
 
+                    const selectStarted = Date.now();
                     const { rows: getInProTrans, rowCount } = await pgDatabaseForReport.query(
                         query,
                         params
                     );
+                    console.log(`[Direct] SELECT finished. Type: ${conditionType}. Product: ${productType}. Time: ${Date.now() - selectStarted} ms. Rows: ${rowCount}`);
                     console.log("🚀 ~ CAMS_PAY_TRANSACTION ~ rowCount:", rowCount, productType, getInProTrans[0])
 
                     if (!getInProTrans || getInProTrans.length === 0) {
@@ -353,7 +376,7 @@ class TransactionRefetchDirect {
 
         } catch (error: any) {
             console.error("Error in InprogressToCaptured execute:", error);
-            
+
             // Send error email
             try {
                 if (process.env.MODE !== 'DEV') {
@@ -373,7 +396,7 @@ class TransactionRefetchDirect {
             } catch (emailError) {
                 console.error('❌ Failed to send error email:', emailError);
             }
-            
+
             // Re-throw to be caught by run() method
             throw error;
         }
@@ -397,7 +420,7 @@ class TransactionRefetchDirect {
             });
         } catch (error: any) {
             console.error("❌ Error in InprogressToCaptured Direct route handler:", error);
-            
+
             // Send error email
             try {
                 if (process.env.MODE !== 'DEV') {
@@ -417,7 +440,7 @@ class TransactionRefetchDirect {
             } catch (emailError) {
                 console.error('❌ Failed to send error email:', emailError);
             }
-            
+
             // Return error response instead of crashing
             return res.status(500).json({
                 success: false,
@@ -575,14 +598,27 @@ class TransactionRefetchDirect {
                 .join(", ");
 
             //condition based on trxn_status
+            const batchDays = transactions
+                .map((tx: any) => (tx.created_date ? toIstDay(tx.created_date) : ""))
+                .filter((day: string) => /^\d{4}-\d{2}-\d{2}$/.test(day))
+                .sort();
+            const dayWindow = batchDays.length
+                ? `
+        AND created_date >= DATE '${batchDays[0]} 00:00:00'
+        AND created_date < DATE '${addCalendarDays(batchDays[batchDays.length - 1], 1)} 00:00:00'
+      `
+                : "";
+
             let condition = conditionType == "INPROGRESS" ? `
         trxn_status NOT IN ('CAPTURED')
         AND recon_status = 'QUEUE'
         AND camspay_ref_no IN (${placeholdersReport})
+        ${dayWindow}
             ` : `
         trxn_status IN ('CAPTURED')
         AND recon_status = 'QUEUE'
         AND camspay_ref_no IN (${placeholdersReport})
+        ${dayWindow}
               `;
 
             const reportQuery = `
@@ -592,10 +628,12 @@ class TransactionRefetchDirect {
       WHERE ${condition}
     `;
 
+            const recheckStarted = Date.now();
             const { rows: getChangeTrans, rowCount } = await pgDatabaseForReport.query(
                 reportQuery,
                 changedRefNos
             );
+            console.log(`[Direct] RECHECK finished. Type: ${conditionType}. Time: ${Date.now() - recheckStarted} ms. Rows: ${rowCount}`);
             console.log("🚀 ~ CAMS_PAY_TRANSACTION ~ rowCount2222:", rowCount)
 
             if (getChangeTrans.length === 0) {
@@ -608,6 +646,18 @@ class TransactionRefetchDirect {
 
 
             // Step 6: Update correct source transactions
+            const createdDateByRef = new Map(
+                transactions.map((tx: any) => {
+                    const day = tx.created_date ? toIstDay(tx.created_date) : "";
+                    return [String(tx.camspay_ref_no), day];
+                })
+            );
+            for (const row of comparison.correctSourceData) {
+                const day = createdDateByRef.get(String(row.camspay_ref_no)) ?? "";
+                row.matchDay = /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null;
+                row.matchNextDay = row.matchDay ? addCalendarDays(row.matchDay, 1) : null;
+            }
+
             await this.updateCorrectTransactions(
                 comparison.correctSourceData,
                 columnsToSelect,
@@ -678,7 +728,7 @@ class TransactionRefetchDirect {
             if (!target) {
                 mismatches.push({
                     [uniqueKey]: key,
-                    issue: "Missing in target data",
+                    issues: ["Missing in target data"],
                     correctData: src,
                 });
                 continue;
@@ -773,8 +823,11 @@ class TransactionRefetchDirect {
         batchSize = 5000
     ) => {
         console.log("updateCorrectTransactions called");
+        const updateStarted = Date.now();
+        let updatedRows = 0;
 
         for (const record of correctSourceData) {
+            if (!record.matchDay || !record.matchNextDay) continue;
             const setClauses: string[] = [];
             const values: any[] = [];
             let idx = 1;
@@ -809,11 +862,15 @@ class TransactionRefetchDirect {
       UPDATE reportschema."reportTransactionsDirect"
       SET ${setClauses.join(", ")}
       WHERE camspay_ref_no = $${idx}
+        AND created_date >= DATE '${record.matchDay} 00:00:00'
+        AND created_date < DATE '${record.matchNextDay} 00:00:00'
     `;
 
             await pgDatabaseForReport.query(updateQuery, values);
+            updatedRows++;
 
         }
+        console.log(`[Direct] UPDATE finished. Time: ${Date.now() - updateStarted} ms. Rows: ${updatedRows}`);
     };
 
     DynamicDB = async (
@@ -832,8 +889,8 @@ class TransactionRefetchDirect {
             let dbConfigs = JSON.parse(rawDataConfig);
             if (process.env.MODE !== 'DEV')
                 dbConfigs = await uploadDynamicDb.runMonthlyFunction(dbConfigs)
-
-            for (const config of dbConfigs) {
+         
+            const dbPromises = dbConfigs.map(async (config: any) => {
                 if (
                     schema !== config.schema ||
                     table !== config.table ||
@@ -873,7 +930,8 @@ class TransactionRefetchDirect {
                 } finally {
                     await client.end();
                 }
-            };
+            });
+            await Promise.all(dbPromises);
         } catch (error) {
             console.log(error);
 

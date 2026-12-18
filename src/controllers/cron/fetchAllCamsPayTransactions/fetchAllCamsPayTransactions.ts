@@ -7,8 +7,9 @@ const { Op } = require("sequelize");
 import { Client } from "pg";
 import { cronPrivileges } from "../../../database/models";
 import { createTempClientConfig } from "../../../helpers/dbConnectionHelper";
-
+import camspayMismatchLogs from "../../../database/models/camspayMismatchLogs";
 const batchSize: any = Number(process.env.BATCH_SIZE) || 0;
+
 class App {
   constructor() { }
 
@@ -67,6 +68,67 @@ class App {
     return getData;
   };
 
+  // Fetch cron only. CAMS month tables are MMYYYY in IST. The container clock is
+  // UTC, so on the 1st before 05:30 IST this cron was still on the previous month
+  // and never opened the new partition.
+  runFetchMonthlyFunction = (dbConfigs: any) => {
+    const getData = [];
+    const duplicate: string[] = [];
+    const istParts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(new Date());
+    const istPart = (type: string) =>
+      istParts.find((part) => part.type === type)?.value || "";
+    const day = Number(istPart("day"));
+    const currentMonthYear = `${istPart("month")}${istPart("year")}`;
+    const previousMonthAnchor = new Date(
+      Date.UTC(Number(istPart("year")), Number(istPart("month")) - 1, 1)
+    );
+    previousMonthAnchor.setUTCDate(0);
+    const previousMonthYear = `${String(
+      previousMonthAnchor.getUTCMonth() + 1
+    ).padStart(2, "0")}${previousMonthAnchor.getUTCFullYear()}`;
+
+    for (let index = 0; index < dbConfigs.length; index++) {
+      const element = dbConfigs[index];
+
+      if (day >= 1 && day <= 10) {
+        if (!duplicate.includes(`${element.table}_${previousMonthYear}`)) {
+          getData.push({
+            host: element.host,
+            user: element.user,
+            password: element.password,
+            database: element.database,
+            schema: element.schema,
+            table: `${element.table}_${previousMonthYear}`,
+            port: 5432,
+          });
+          duplicate.push(`${element.table}_${previousMonthYear}`);
+        }
+      }
+      if (!duplicate.includes(`${element.table}_${currentMonthYear}`)) {
+        getData.push({
+          host: element.host,
+          user: element.user,
+          password: element.password,
+          database: element.database,
+          schema: element.schema,
+          table: `${element.table}_${currentMonthYear}`,
+          port: 5432,
+        });
+        duplicate.push(`${element.table}_${currentMonthYear}`);
+      }
+    }
+    console.log(
+      `fetchAllCamsPayTransactions IST day ${day} partitions:`,
+      getData.map((row: { table: string }) => row.table)
+    );
+    return getData;
+  };
+
   callingFetch = async (req: any, res: any) => {
     try {
       const { to, from } = req.body;
@@ -102,10 +164,10 @@ class App {
         }
       };
       if (process.env.MODE !== 'DEV')
-        dbConfigs = this.runMonthlyFunction(dbConfigs)
+        dbConfigs = this.runFetchMonthlyFunction(dbConfigs)
 
       // Using imported createTempClientConfig from top of file
-      
+
       const dbPromises = dbConfigs.map(async (config: any) => {
         // Use centralized helper for consistent connection handling
         const clientConfig = createTempClientConfig(config, 10000);
@@ -152,8 +214,7 @@ class App {
   ) => {
     console.log("🚀 Cron job started!");
 
-    const startDate = "2025-01-31T00:02:00.000Z";
-    const endDate = "2025-03-03T02:12:00.000Z";
+    const cronRunStartTime = new Date();
 
     let lastTransactionDate: string | null = null;
     let lastTransRefNo: string | null = null;
@@ -179,28 +240,6 @@ class App {
       order: [["createdAt", "DESC"]],
       raw: true,
     });
-
-
-
-    // if (ignoreMultiTaskAtSame) {
-
-    //   const getIgnoreDate = await this.ignoreMultiTaskAtSame(
-    //     ignoreMultiTaskAtSame.lastTransRefNo || "",
-    //     ignoreMultiTaskAtSame.db_name,
-    //     ignoreMultiTaskAtSame.schema_name,
-    //     ignoreMultiTaskAtSame.table_name
-    //   ); 
-    //   console.log(getIgnoreDate,'getIgnoreDate ..')
-
-    //   if (!getIgnoreDate) return;
-
-    //   console.log('process :',{
-    //     status:getIgnoreDate,
-    //     db_name:ignoreMultiTaskAtSame.db_name,
-    //     schema_name: ignoreMultiTaskAtSame.schema_name,
-    //     table_name :ignoreMultiTaskAtSame.table_name
-    //   });
-    // }
 
     let jobEntry: any = await cronJobForGetTrans.findOne({
       where: {
@@ -237,6 +276,8 @@ class App {
         skipCount,
         lastTransRefNo,
         lastTransactionDate,
+        startDate: cronRunStartTime,
+        endDate: null,
       });
     } else {
       console.log("🆕 Creating new job entry");
@@ -265,8 +306,8 @@ class App {
         executionTime,
         totalCount: 0,
         batchSize: batchSize,
-        startDate,
-        endDate,
+        startDate: cronRunStartTime,
+        endDate: null,
         db_name: database, // Corrected from dbName → db_name
         schema_name: schema, // Corrected from schemaName → schema_name
         table_name: table,
@@ -278,6 +319,7 @@ class App {
       const startTimeInput = new Date(); // now
       let getPriCount = executionTime == "" ? false : true;
       let getCurrentTime: any;
+      let isChangeTheDate = false
       while (true) {
         await jobEntry.update({
           status: "In Progress",
@@ -303,15 +345,6 @@ class App {
           break;
         }
 
-        // Testing purpose only
-        // if (count === 1) {
-        //   console.log("✅ No more transactions to fetch.");
-        //   break;
-        // }
-        // count++;
-
-
-
         // Upload transactions
         const uploadResult: any =
           await transactionReport.uploadTransactionDetailsIntoXoxo(
@@ -323,7 +356,9 @@ class App {
         totalProcessed += Math.abs(transactions.length - uploadResult.failed);
 
         if (uploadResult.failed == transactions.length) {
-          // console.log("✅  forced cancel ");
+
+          isChangeTheDate = await this.checkTheForceCancel(table, lastTransactionDate)
+
           getErrorMessage = `forced cancel because it was tracked in loop . `;
           break;
         }
@@ -386,16 +421,18 @@ class App {
       // else executionTime = getCurrentTime
 
 
-      // Update job entry with results
-      await jobEntry.update({
-        status: "Completed",
-        errorMessage: getErrorMessage,
-        executionTime: getCurrentTime == "" ? executionTime : getCurrentTime,
-        totalCount: totalProcessed,
-        lastTransRefNo,
-        lastTransactionDate,
-        skipCount,
-      });
+      if (!isChangeTheDate)
+        // Update job entry with results
+        await jobEntry.update({
+          status: "Completed",
+          errorMessage: getErrorMessage,
+          executionTime: getCurrentTime == "" ? executionTime : getCurrentTime,
+          totalCount: totalProcessed,
+          lastTransRefNo,
+          lastTransactionDate,
+          skipCount,
+          endDate: new Date(),
+        });
     } catch (error: any) {
       console.error("🚨 Error in cron job:", error.message);
 
@@ -407,9 +444,84 @@ class App {
         lastTransRefNo,
         lastTransactionDate,
         skipCount,
+        endDate: new Date(),
       });
 
       await this.logError("fetchAllTransactions", error.message, 0, null, null);
+    }
+  };
+
+  checkTheForceCancel = async (table_name: string, last_trxn_date: any) => {
+    let isChangeTheDate = false
+    try {
+
+      const getTransDataFromDirect = await clientReportDb.query(
+        `
+      SELECT
+          created_date,
+          camspay_ref_no,
+          'DIRECT' AS source
+      FROM reportschema."reportTransactionsDirect"
+      WHERE table_name = $1
+      ORDER BY created_date DESC
+      LIMIT 5
+      `,
+        [table_name]
+      );
+
+      const getTransDataFromNonDirect = await clientReportDb.query(
+        `
+      SELECT
+          created_date,
+          camspay_ref_no,
+          'NON_DIRECT' AS source
+      FROM reportschema."reportTransactionsNonDirect"
+      WHERE table_name = $1
+      ORDER BY created_date DESC
+      LIMIT 5
+      `,
+        [table_name]
+      );
+
+      const checkDate = []
+
+      if (getTransDataFromDirect.rows.length > 0) checkDate.push(...getTransDataFromDirect.rows)
+
+      if (getTransDataFromNonDirect.rows.length > 0) checkDate.push(...getTransDataFromNonDirect.rows)
+
+      if (checkDate.length > 0) {
+        const latestRecord = checkDate.reduce((latest, current) =>
+          new Date(current.created_date) > new Date(latest.created_date)
+            ? current
+            : latest
+        );
+
+
+
+        const latestDate = new Date(latestRecord.created_date);
+        const lastTxnDate = new Date(last_trxn_date);
+
+        const isSame = latestDate.getTime() === lastTxnDate.getTime();
+
+
+        if (!isSame) {
+          console.log(
+            "Last transaction date mismatch detected. Notification email is not sent.",
+            {
+              table_name,
+              previousDate: String(last_trxn_date),
+              latestDate: latestRecord.created_date,
+              lastTransRefNo: latestRecord.camspay_ref_no,
+            }
+          );
+        }
+        return isChangeTheDate;
+      }
+
+      return isChangeTheDate;
+    } catch (error) {
+      console.error(error);
+      throw error;
     }
   };
 
@@ -510,17 +622,12 @@ class App {
       WHERE 1=1
     `;
 
+      query += `
+      AND merchant_id not in ('991260')
+      `
       let params: any[] = [];
       let paramIndex = 1;
 
-
-
-      // ✅ Composite cursor (skip if first run)
-      // if (lastTransactionDate && lastTransRefNo) {
-      //   query += ` AND (created_date, camspay_ref_no) > ($${paramIndex}, $${paramIndex + 1})`;
-      //   params.push(lastTransactionDate, lastTransRefNo);
-      //   paramIndex += 2;
-      // }
       // ✅ Composite cursor (skip if first run)
       if (lastTransactionDate) {
         query += ` AND (created_date) >= ($${paramIndex})`;
@@ -761,7 +868,16 @@ class App {
     "upi_payee_vpa",
     "sub_paytype",
     "card_region",
-    "card_subtypecategory"
+    "card_subtypecategory",
+    "scheme_tid",
+    "orderamount",
+    "bse_membercode",
+    "bse_clientcode",
+    "bse_acctype",
+    "bse1",
+    "bse2",
+    "bse3",
+    "currency"
   ];
 
   getMultipleMerchantAndSubBillerDetails = async (
@@ -788,7 +904,7 @@ class App {
       const dbPromises = dbConfigs.map(async (config: any) => {
         // Use centralized helper for consistent connection handling
         const { Client } = require('pg');
-        
+
         const clientConfig = createTempClientConfig(config, 10000);
         const client = new Client(clientConfig);
 
@@ -810,8 +926,6 @@ class App {
   SELECT 
     merchant_id,
     subbiller_id,
-    sub_biller_name,
-    pg_merchant_id,
     vendor_id,
     settlement_pay_type,
     settlement_type
@@ -822,6 +936,164 @@ class App {
 
           const result = await withRetry(() => client.query(query));
           return result.rows;
+        } catch (dbError: any) {
+          console.error(`Error in ${config.database}:`, {
+            message: dbError.message,
+            code: dbError.code,
+            routine: dbError.routine,
+          });
+          throw new Error(`Failure for ${config.database}: ${dbError.message}`);
+        } finally {
+          await client.end();
+        }
+      });
+
+      const allResults = await Promise.allSettled(dbPromises);
+      const successfulResults = allResults
+        .filter(res => res.status === 'fulfilled')
+        .map((res: any) => res.value)
+        .flat();
+
+      // TEMP override: prefer Non Direct Credit only for these MID/SID/vendor/product keys.
+      // Delete this block (allowlist + split/filter) later to restore the old return of successfulResults.
+      const makeOverrideKey = (
+        merchantId: string,
+        subBillerId: string,
+        vendorId: string,
+        settlementPayType: string
+      ) =>
+        `${String(merchantId).trim()}|${String(subBillerId).trim()}|${String(vendorId).trim().toUpperCase()}|${String(settlementPayType).trim().toUpperCase()}`;
+
+      const NON_DIRECT_CREDIT_OVERRIDE_KEYS = new Set([
+        makeOverrideKey('991404', '772118', 'ICICI-UPI', 'UPI AUTOPAY'),
+        makeOverrideKey('991404', '772171', 'ICICI-UPI', 'UPI AUTOPAY'),
+        makeOverrideKey('991122', '771211', 'ICICI-UPI', 'UPI AUTOPAY'),
+        makeOverrideKey('991204', '772491', 'ICICI-UPI', 'UPI AUTOPAY'),
+        makeOverrideKey('991204', '772491', 'ICICI-UPI', 'UPI'),
+      ]);
+
+      const requiredFields = [
+        'merchant_id',
+        'subbiller_id',
+        'vendor_id',
+        'settlement_pay_type',
+        'settlement_type',
+      ];
+
+      const overrideRows: any[] = [];
+      const otherRows: any[] = [];
+      for (const row of successfulResults) {
+        const key = makeOverrideKey(
+          row.merchant_id,
+          row.subbiller_id,
+          row.vendor_id,
+          row.settlement_pay_type
+        );
+        if (NON_DIRECT_CREDIT_OVERRIDE_KEYS.has(key)) {
+          overrideRows.push(row);
+        } else {
+          otherRows.push(row);
+        }
+      }
+
+      const completeOverrideRows = overrideRows.filter((row: any) =>
+        requiredFields.every(
+          (field) =>
+            row[field] !== null &&
+            row[field] !== undefined &&
+            String(row[field]).trim() !== ''
+        )
+      );
+
+      const groupedByKey = new Map<string, Map<string, any>>();
+      for (const row of completeOverrideRows) {
+        const key = makeOverrideKey(
+          row.merchant_id,
+          row.subbiller_id,
+          row.vendor_id,
+          row.settlement_pay_type
+        );
+        const settlementType = String(row.settlement_type).trim();
+        if (!groupedByKey.has(key)) groupedByKey.set(key, new Map());
+        groupedByKey.get(key)!.set(settlementType, row);
+      }
+
+      const filteredOverrideResults: any[] = [];
+      for (const settlementTypes of groupedByKey.values()) {
+        if (
+          settlementTypes.has('Non Direct Credit') &&
+          settlementTypes.has('Direct Credit')
+        ) {
+          settlementTypes.delete('Direct Credit');
+        }
+        filteredOverrideResults.push(...settlementTypes.values());
+      }
+
+      // console.log(...otherRows, ...filteredOverrideResults);
+
+
+      return [...otherRows, ...filteredOverrideResults];
+    } catch (error) {
+      console.error("Fatal error in getMultipleMerchantAndSubBillerDetails:", error);
+      throw error;
+    }
+  };
+
+  getIppoPayMerchantDetails = async (
+    merchantSubBillerList: { merchantId: string }[]
+  ) => {
+    try {
+      const rawDataConfig: any = process.env.IPPO_PAY_SETTLEMENT_DETAILS || '[]';
+      const dbConfigs = JSON.parse(rawDataConfig);
+      if (!dbConfigs.length) throw new Error('No DB configs found');
+
+
+      const withRetry = async (fn: () => Promise<any>, retries = 3) => {
+        try {
+          return await fn();
+        } catch (err: any) {
+          if (err.code === '40001' && retries > 0) {
+            console.warn('Retrying due to replica conflict...');
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            return withRetry(fn, retries - 1);
+          }
+          throw err;
+        }
+      };
+
+      const dbPromises = dbConfigs.map(async (config: any) => {
+        // Use centralized helper for consistent connection handling
+        const { Client } = require('pg');
+
+        const clientConfig = createTempClientConfig(config, 10000);
+        const client = new Client(clientConfig);
+
+        try {
+          await client.connect();
+          await client.query(`SET statement_timeout = 60000`);
+
+          if (merchantSubBillerList.length === 0) return [];
+
+          // Prepare WHERE clause using VALUES
+          const valuesList = merchantSubBillerList
+            .map(({ merchantId }) =>
+              `('${merchantId}')`
+            )
+            .join(',');
+
+          const query = `
+  SELECT 
+    merchantid as merchant_id
+  FROM ${config.schema}.${config.table}
+  WHERE (merchantid) IN (${valuesList})
+    AND is_active = 'Y'
+    group by merchantid
+`;
+
+          const result = await withRetry(() => client.query(query));
+          return result.rows;
+
+
         } catch (dbError: any) {
           console.error(`Error in ${config.database}:`, {
             message: dbError.message,
@@ -895,7 +1167,7 @@ class App {
       for (const config of dbConfigs) {
         // Use centralized helper for consistent connection handling
         const { Client } = require('pg');
-        
+
         const clientConfig = createTempClientConfig(config, 10000);
         const client = new Client(clientConfig);
 
@@ -912,13 +1184,15 @@ class App {
             scheme_type,
             scheme_code,
             scheme_name,
-            scheme_amount
+            scheme_amount,
+            scheme_tid
           FROM ${config.schema}.${config.table}
           WHERE camspay_ref_no IN (${placeholders})
-          AND entry_date BETWEEN $${camspayRefArray.length + 1} AND $${camspayRefArray.length + 2}
+   
         `;
-
-          const params = [...camspayRefArray, formattedMinDate, formattedNow];
+          // AND entry_date BETWEEN $${camspayRefArray.length + 1} AND $${camspayRefArray.length + 2}
+          // const params = [...camspayRefArray, formattedMinDate, formattedNow];
+          const params = [...camspayRefArray];
           const result = await withRetry(() => client.query(query, params));
 
           if (result.rows.length) {
@@ -941,6 +1215,27 @@ class App {
       throw error;
     }
   };
+
+  saveAmcRecord = async (camspay_ref_no: any, amc_code: any, folio: any, scheme_type: any, scheme_code: any, scheme_name: any, scheme_amount: any, scheme_tid: any) => {
+    try {
+      await camspayMismatchLogs.create({
+        camspay_ref_no,
+        correct_data: {
+          amc_code,
+          folio,
+          scheme_type,
+          scheme_code,
+          scheme_name,
+          scheme_amount,
+          scheme_tid
+        },
+        issues: [""]
+      })
+    } catch (error) {
+      console.log(error);
+
+    }
+  }
 
 }
 

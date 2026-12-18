@@ -14,6 +14,22 @@ import pgDataForReport from "../database/pgDatabaseForReport";
 import { sequelize } from "../database/database";
 const zlib = require("zlib");
 const BATCH_SIZE = 5000; // Define batch size to avoid exceeding PostgreSQL parameter limits
+const CAMSPAY_UPI_OFFLINE_PRODUCT_NAME = (() => {
+  const configuredValue = process.env.CAMSPAY_UPI_OFFLINE_PRODUCT_NAME;
+
+  if (!configuredValue) {
+    return ["UPI/OFFLINE"];
+  }
+
+  try {
+    const parsedValue = JSON.parse(configuredValue);
+    if (Array.isArray(parsedValue) && parsedValue.length > 0) {
+      return parsedValue;
+    }
+  } catch (error) { }
+
+  return [configuredValue];
+})();
 
 async function transactionCompressed(transactions: any[]) {
   try {
@@ -25,7 +41,7 @@ async function transactionCompressed(transactions: any[]) {
 }
 
 async function getDateRangeKeepFirst(createdDate: any, lessDate: any, greaterDate: any) {
-  const date = moment(createdDate).tz("Asia/Kolkata");
+  const date = moment(createdDate);
 
   const createdStart = date.clone().startOf("month").format("YYYY-MM-DD");
   const createdEnd = date.clone().add(1, "month").startOf("month").format("YYYY-MM-DD");
@@ -62,7 +78,22 @@ async function getAzureContainerID() {
   } catch (error) { }
 }
 
-async function updateCamsPayDetails(getTransactionId: any, status: any, createdStart: any, createdEnd: any, is_already_reconciliation = false) {
+const isCamspayUpiOfflineProduct = (productName?: string) =>
+  CAMSPAY_UPI_OFFLINE_PRODUCT_NAME.includes(productName || "");
+
+const getCamspayTransactionTable = (productName?: string) =>
+  isCamspayUpiOfflineProduct(productName)
+    ? "camspay_upi_offline_trxn_details"
+    : "reportTransactionsNonDirect";
+
+async function updateCamsPayDetails(
+  getTransactionId: any,
+  status: any,
+  createdStart: any,
+  createdEnd: any,
+  is_already_reconciliation = false,
+  productName?: string
+) {
   try {
     if (!Array.isArray(getTransactionId) || getTransactionId.length === 0) {
       return { message: "Transaction IDs must be a non-empty array" };
@@ -77,7 +108,14 @@ async function updateCamsPayDetails(getTransactionId: any, status: any, createdS
     // Process updates in batches
     for (let i = 0; i < getTransactionId.length; i += BATCH_SIZE) {
       const batch = getTransactionId.slice(i, i + BATCH_SIZE);
-      const batchResult = await updateCamsPayBatch(batch, status, createdStart, createdEnd, is_already_reconciliation);
+      const batchResult = await updateCamsPayBatch(
+        batch,
+        status,
+        createdStart,
+        createdEnd,
+        is_already_reconciliation,
+        productName
+      );
       if (batchResult.updatedRecords && batchResult.updatedRecords.length > 0) {
         updatedRecords = updatedRecords.concat(batchResult.updatedRecords);
       }
@@ -95,7 +133,14 @@ async function updateCamsPayDetails(getTransactionId: any, status: any, createdS
 }
 
 // Function to process a single batch
-async function updateCamsPayBatch(batchTransactionIds: any, status: any, createdStart: any, createdEnd: any, is_already_reconciliation: boolean) {
+async function updateCamsPayBatch(
+  batchTransactionIds: any,
+  status: any,
+  createdStart: any,
+  createdEnd: any,
+  is_already_reconciliation: boolean,
+  productName?: string
+) {
   if (batchTransactionIds.length === 0) return { updatedRecords: [] };
 
   try {
@@ -103,8 +148,9 @@ async function updateCamsPayBatch(batchTransactionIds: any, status: any, created
       .map((_: any, i: any) => `$${i + 3}`)
       .join(",");
 
+    const sourceTable = getCamspayTransactionTable(productName);
     const query = `
-      UPDATE reportschema."reportTransactionsNonDirect"
+      UPDATE reportschema."${sourceTable}"
       SET recon_status = $1 ,is_already_reconciliation = $2
       WHERE camspay_ref_no IN (${placeholders}) 
       AND created_date >= DATE '${createdStart} 00:00:00'
@@ -133,7 +179,7 @@ async function updateCamsPayDetailsAfterRecon(
   createdStart: any,
   createdEnd: any,
   batchSize = 10000, // Process in batches
-
+  productName?: string
 ) {
   try {
     // console.log("Processing transactions in batches...");
@@ -200,8 +246,9 @@ async function updateCamsPayDetailsAfterRecon(
         )
         .join(" ");
 
+      const sourceTable = getCamspayTransactionTable(productName);
       const query = `
-      UPDATE reportschema."reportTransactionsNonDirect"
+      UPDATE reportschema."${sourceTable}"
       SET 
         recon_status = $1, 
         recon_id = $2, 
@@ -482,6 +529,16 @@ const calculateSettlementDate = (
   // Parse settlement TAT
   const settlementTat = transaction.settlementTat;
 
+  if (settlementTat == null || String(settlementTat).trim() === "") {
+    const now = moment().tz("Asia/Kolkata");
+    return {
+      trxn_date: transaction.trxn_date,
+      settlementDate: now,
+      formattedDate: "No Data",
+      status: "Low",
+    };
+  }
+
   if (settlementTat.toLowerCase() === "TDay".toLocaleLowerCase()) {
     settlementDate.add(24, "hours");
   } else if (/^T\+\d+$/.test(settlementTat)) {
@@ -675,6 +732,8 @@ const killOldConnections = async () => {
 };
 
 export {
+  CAMSPAY_UPI_OFFLINE_PRODUCT_NAME,
+  isCamspayUpiOfflineProduct,
   userLists,
   isFileExists,
   checkIfBlobExists,
@@ -690,6 +749,7 @@ export {
   transactionCompressed,
   transactionUnCompressed,
   getAzureContainerID,
+  getCamspayTransactionTable,
   getDateRangeKeepFirst,
   killOldConnections
 };

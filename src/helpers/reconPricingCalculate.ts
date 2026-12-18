@@ -1,4 +1,7 @@
 
+const roundToTwo = (value: number) =>
+  Math.round((value + Number.EPSILON) * 100) / 100;
+
 function calculateSuccessFeeSlab(amount: number, pricingData: any[], type: string) {
   for (const slab of pricingData) {
     const isSubCategoryUsed = Array.isArray(slab.subCategory) && slab.subCategory.length > 0;
@@ -18,13 +21,16 @@ function calculateSuccessFeeSlab(amount: number, pricingData: any[], type: strin
       );
 
       if (match) {
-        const flatFee = slab.flat && slab.flat !== ""
+        const rawFlatFee = slab.flat && slab.flat !== ""
           ? parseFloat(slab.flat)
           : (amount * parseFloat(slab.percentage || '0')) / 100;
 
         const gstRate = parseFloat(slab.gst || '0') || 0;
-        const gst = (flatFee * gstRate) / 100;
-        const totalAmount = flatFee + gst;
+        const rawGst = (rawFlatFee * gstRate) / 100;
+
+        const flatFee = roundToTwo(rawFlatFee);
+        const gst = roundToTwo(rawGst);
+        const totalAmount = roundToTwo(flatFee + gst);
 
         return {
           flatFee,
@@ -55,7 +61,7 @@ function calculateSuccessFeeSlab(amount: number, pricingData: any[], type: strin
 
           if (!match) continue;
 
-          const flatFee = nested.flat && nested.flat !== ""
+          const rawFlatFee = nested.flat && nested.flat !== ""
             ? parseFloat(nested.flat)
             : (amount * parseFloat(nested.percentage || '0')) / 100;
 
@@ -63,8 +69,11 @@ function calculateSuccessFeeSlab(amount: number, pricingData: any[], type: strin
           const gstRate = nested.gst && nested.gst !== "" 
             ? parseFloat(nested.gst) 
             : 0;
-          const gst = (flatFee * gstRate) / 100;
-          const totalAmount = flatFee + gst;
+          const rawGst = (rawFlatFee * gstRate) / 100;
+
+          const flatFee = roundToTwo(rawFlatFee);
+          const gst = roundToTwo(rawGst);
+          const totalAmount = roundToTwo(flatFee + gst);
 
           return {
             flatFee,
@@ -89,13 +98,16 @@ function calculateSuccessFeeSlab(amount: number, pricingData: any[], type: strin
 
       if (!match) continue;
 
-      const flatFee = item.flat && item.flat !== ""
+      const rawFlatFee = item.flat && item.flat !== ""
         ? parseFloat(item.flat)
         : (amount * parseFloat(item.percentage || '0')) / 100;
 
       const gstRate = parseFloat(item.gst || slab.gst || '0') || 0;
-      const gst = (flatFee * gstRate) / 100;
-      const totalAmount = flatFee + gst;
+      const rawGst = (rawFlatFee * gstRate) / 100;
+
+      const flatFee = roundToTwo(rawFlatFee);
+      const gst = roundToTwo(rawGst);
+      const totalAmount = roundToTwo(flatFee + gst);
 
       return {
         flatFee,
@@ -135,13 +147,16 @@ function calculateSuccessFeeSlabVolume(count: number, amount: any, pricingData: 
       );
 
       if (match) {
-        const flatFee = slab.flat && slab.flat !== ""
+        const rawFlatFee = slab.flat && slab.flat !== ""
           ? parseFloat(slab.flat)
           : (amount * parseFloat(slab.percentage || '0')) / 100;
 
         const gstRate = parseFloat(slab.gst || '0') || 0;
-        const gst = (flatFee * gstRate) / 100;
-        const totalAmount = flatFee + gst;
+        const rawGst = (rawFlatFee * gstRate) / 100;
+
+        const flatFee = roundToTwo(rawFlatFee);
+        const gst = roundToTwo(rawGst);
+        const totalAmount = roundToTwo(flatFee + gst);
 
         return {
           flatFee,
@@ -173,7 +188,7 @@ function calculateSuccessFeeSlabVolume(count: number, amount: any, pricingData: 
 
           if (!match) continue;
 
-          const flatFee = nested.flat && nested.flat !== ""
+          const rawFlatFee = nested.flat && nested.flat !== ""
             ? parseFloat(nested.flat)
             : (amount * parseFloat(nested.percentage || '0')) / 100;
 
@@ -181,8 +196,11 @@ function calculateSuccessFeeSlabVolume(count: number, amount: any, pricingData: 
           const gstRate = nested.gst && nested.gst !== "" 
             ? parseFloat(nested.gst) 
             : 0;
-          const gst = (flatFee * gstRate) / 100;
-          const totalAmount = flatFee + gst;
+          const rawGst = (rawFlatFee * gstRate) / 100;
+
+          const flatFee = roundToTwo(rawFlatFee);
+          const gst = roundToTwo(rawGst);
+          const totalAmount = roundToTwo(flatFee + gst);
 
           return {
             flatFee,
@@ -218,13 +236,16 @@ function calculateSuccessFeeSlabVolume(count: number, amount: any, pricingData: 
 
       if (!match) continue;
 
-      const flatFee = item.flat && item.flat !== ""
+      const rawFlatFee = item.flat && item.flat !== ""
         ? parseFloat(item.flat)
         : (amount * parseFloat(item.percentage || '0')) / 100;
 
       const gstRate = parseFloat(item.gst || slab.gst || '0') || 0;
-      const gst = (flatFee * gstRate) / 100;
-      const totalAmount = flatFee + gst;
+      const rawGst = (rawFlatFee * gstRate) / 100;
+
+      const flatFee = roundToTwo(rawFlatFee);
+      const gst = roundToTwo(rawGst);
+      const totalAmount = roundToTwo(flatFee + gst);
 
       return {
         flatFee,
@@ -358,13 +379,16 @@ function calculateSuccessFeeStatus(
       );
 
       if (match) {
-        const flatFee = mainSlab.flat !== ""
+        const rawFlatFee = mainSlab.flat !== ""
           ? parseFloat(mainSlab.flat)
           : (amount * parseFloat(mainSlab.percentage || '0')) / 100;
 
         const gstRate = parseFloat(mainSlab.gst || '0') || 0;
-        const gst = (flatFee * gstRate) / 100;
-        const totalAmount = flatFee + gst;
+        const rawGst = (rawFlatFee * gstRate) / 100;
+
+        const flatFee = roundToTwo(rawFlatFee);
+        const gst = roundToTwo(rawGst);
+        const totalAmount = roundToTwo(flatFee + gst);
 
         return {
           flatFee,
@@ -396,13 +420,16 @@ function calculateSuccessFeeStatus(
       );
 
       if (match) {
-        const flatFee = subSlab.flat !== ""
+        const rawFlatFee = subSlab.flat !== ""
           ? parseFloat(subSlab.flat)
           : (amount * parseFloat(subSlab.percentage || '0')) / 100;
 
         const gstRate = parseFloat(subSlab.gst || '0') || 0;
-        const gst = (flatFee * gstRate) / 100;
-        const totalAmount = flatFee + gst;
+        const rawGst = (rawFlatFee * gstRate) / 100;
+
+        const flatFee = roundToTwo(rawFlatFee);
+        const gst = roundToTwo(rawGst);
+        const totalAmount = roundToTwo(flatFee + gst);
 
         return {
           flatFee,
@@ -448,13 +475,16 @@ function calculateSuccessFeeStatusVolume(count: number, amount: any, pricingData
       );
 
       if (match) {
-        const flatFee = mainSlab.flat !== ""
+        const rawFlatFee = mainSlab.flat !== ""
           ? parseFloat(mainSlab.flat)
           : (amount * parseFloat(mainSlab.percentage || '0')) / 100;
 
         const gstRate = parseFloat(mainSlab.gst || '0') || 0;
-        const gst = (flatFee * gstRate) / 100;
-        const totalAmount = flatFee + gst;
+        const rawGst = (rawFlatFee * gstRate) / 100;
+
+        const flatFee = roundToTwo(rawFlatFee);
+        const gst = roundToTwo(rawGst);
+        const totalAmount = roundToTwo(flatFee + gst);
 
         return {
           flatFee,
@@ -487,13 +517,16 @@ function calculateSuccessFeeStatusVolume(count: number, amount: any, pricingData
       );
 
       if (match) {
-        const flatFee = subSlab.flat !== ""
+        const rawFlatFee = subSlab.flat !== ""
           ? parseFloat(subSlab.flat)
           : (amount * parseFloat(subSlab.percentage || '0')) / 100;
 
         const gstRate = parseFloat(subSlab.gst || '0') || 0;
-        const gst = (flatFee * gstRate) / 100;
-        const totalAmount = flatFee + gst;
+        const rawGst = (rawFlatFee * gstRate) / 100;
+
+        const flatFee = roundToTwo(rawFlatFee);
+        const gst = roundToTwo(rawGst);
+        const totalAmount = roundToTwo(flatFee + gst);
 
         return {
           flatFee,
@@ -844,6 +877,8 @@ function getAcquirerCategorySidSlab(fieldValues: any) {
 function getAcquirerCategory(fieldValues: any, Category: number, getObjectName: string) {
 
   const getData: any = []
+  const subCategoryMatches: any[] = []
+  const categoryMatches: any[] = []
 
   const value = fieldValues;
   if (Array.isArray(value)) {
@@ -855,25 +890,120 @@ function getAcquirerCategory(fieldValues: any, Category: number, getObjectName: 
           (sub: any) => sub.subCategoryId == Category
         )
 
-      if (matchesCategory || matchesSubCategory) {
-        // If the match is on subCategory, only keep that subCategory entry
-        if (matchesSubCategory) {
-          const filteredSub = entry.subCategory.filter(
-            (sub: any) => sub.subCategoryId == Category
-          )
-          getData.push({
-            ...entry,
-            subCategory: filteredSub
-          })
-        } else {
-          getData.push(entry)
-        }
+      if (matchesSubCategory) {
+        const filteredSub = entry.subCategory.filter(
+          (sub: any) => sub.subCategoryId == Category
+        )
+        subCategoryMatches.push({
+          ...entry,
+          subCategory: filteredSub
+        })
+      } else if (matchesCategory) {
+        categoryMatches.push(entry)
       }
     });
   }
 
+  // Resolve ambiguous numeric IDs deterministically:
+  // prefer subCategoryId matches over categoryId matches.
+  // Example: Category=15 can match both categoryId=15 and subCategoryId=15.
+  // Business expectation is to apply the sub-category mapped slab first.
+  if (subCategoryMatches.length > 0) {
+    getData.push(...subCategoryMatches)
+  } else {
+    getData.push(...categoryMatches)
+  }
+
   return { getData, getObjectName }
 
+}
+
+// Vendor-scoped funding: split by vendor_id when flag is on and saved product preference
+// matches txn payment_type_short_name or recon task productName (exact, case-insensitive).
+
+function normalizeFundingProductToken(value: string | undefined | null): string {
+  return String(value ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, " ");
+}
+
+function txnMatchesVendorFundingPreference(
+  prefs: unknown,
+  paymentTypeShortName: string | undefined | null,
+  taskProductName: string | undefined | null
+): boolean {
+  if (!Array.isArray(prefs) || prefs.length === 0) return false;
+
+  const pt = normalizeFundingProductToken(paymentTypeShortName);
+  const taskP = normalizeFundingProductToken(taskProductName);
+
+  return prefs.some((pref) => {
+    const pu = normalizeFundingProductToken(String(pref));
+    if (!pu) return false;
+    return (pt && pu === pt) || (taskP && pu === taskP);
+  });
+}
+
+function isSplitFundingByVendorIdEnabled(transaction: any): boolean {
+  const t = transaction?.splitFundingByVendorId;
+  return t === true || t === 1 || t === "true" || t === "1";
+}
+
+function shouldSplitFundingGroupByVendorId(
+  transaction: any,
+  taskProductName?: string | null
+): boolean {
+  if (!isSplitFundingByVendorIdEnabled(transaction)) return false;
+  return txnMatchesVendorFundingPreference(
+    transaction?.vendorFundingProductPreferences,
+    transaction?.payment_type_short_name ?? transaction?.paymentTypeShortName,
+    taskProductName
+  );
+}
+
+function buildMerchantSubVendorTaskKey(
+  transaction: any,
+  taskProductName?: string | null
+): string {
+  const base = `${transaction.cp_merchant_id}-${transaction.subbiller_id}`;
+  if (!shouldSplitFundingGroupByVendorId(transaction, taskProductName)) {
+    return base;
+  }
+  const vendorRaw = (transaction.vendor_id ?? transaction.vendorId ?? "")
+    .toString()
+    .trim();
+  return `${base}-${vendorRaw || "__MISSING_VENDOR__"}`;
+}
+
+function amcVendorPartFromTransaction(
+  transaction: any,
+  taskProductName?: string | null
+): string {
+  if (!shouldSplitFundingGroupByVendorId(transaction, taskProductName)) {
+    return "";
+  }
+  const vendorRaw = (transaction.vendor_id ?? transaction.vendorId ?? "")
+    .toString()
+    .trim();
+  if (!vendorRaw || vendorRaw === "__MISSING_VENDOR__") return "";
+  return vendorRaw;
+}
+
+function amcVendorPartFromMerchantGroup(merchant: any): string {
+  return (merchant.vendorId ?? merchant.vendor_id ?? "").toString().trim();
+}
+
+function buildAmcFundingKey(
+  merchantId: string | number,
+  subBillerId: string | number,
+  settlementDate: string,
+  vendorPart: string
+): string {
+  const vendor = vendorPart.trim();
+  return vendor
+    ? `${merchantId}-${subBillerId}-${vendor}-${settlementDate}`
+    : `${merchantId}-${subBillerId}-${settlementDate}`;
 }
 
 async function groupTransactionsBySettlementDate(
@@ -888,12 +1018,27 @@ async function groupTransactionsBySettlementDate(
   standSettlementTime: string,
   merchantFlatPriceForVolume: number,
   monthYear: string,
-  callBack: any
+  callBack: any,
+  productName?: string | null
 ) {
   const finalSettlementDate = transaction.finalSettlementDate.split(" ")[0]
 
   let applicableCutoffTime = transaction.finalSettlementDate.split(" ")[1]
-  const merchantAndSubKey = `${transaction.cp_merchant_id}-${transaction.subbiller_id}`;
+  // When true, merchantAndSubKey includes vendor so funding rows / files stay per-vendor for allowed rails only.
+  const vendorSplit = shouldSplitFundingGroupByVendorId(transaction, productName);
+  const vendorRaw = (
+    transaction.vendor_id ??
+    transaction.vendorId ??
+    ""
+  )
+    .toString()
+    .trim();
+  const vendorStorageId = vendorSplit
+    ? vendorRaw || "__MISSING_VENDOR__"
+    : "";
+  const merchantAndSubKey = vendorSplit
+    ? `${transaction.cp_merchant_id}-${transaction.subbiller_id}-${vendorStorageId}`
+    : `${transaction.cp_merchant_id}-${transaction.subbiller_id}`;
   const allowsWeekendSettlement = transaction.allowsWeekendSettlement
   const getFinalSettlementDate = `${finalSettlementDate} ${applicableCutoffTime}`
   if (!groupedData[getFinalSettlementDate]) {
@@ -905,6 +1050,7 @@ async function groupTransactionsBySettlementDate(
       typeMerchant: false,
       monthYear,
       totalTransactions: 0,
+      organization_code:transaction.organization_code ? transaction.organization_code : "",
       beforeAddSettlementTat: transaction.trxn_date,
       settlementDate: `${finalSettlementDate} ${applicableCutoffTime}`,
       withoutPricingTotalAmount: 0,
@@ -918,11 +1064,14 @@ async function groupTransactionsBySettlementDate(
       settlementTat: transaction.settlementTat,
       subBillerName: transaction.subBillerName || "",
       allowsWeekendSettlement,
+      isHoliday: transaction.isHoliday,
+      weekEndDay: transaction.weekEndDay,
       merchantAcquirerFee: 0,
       totalAmountWithPricesDetails: 0,
       merchantFlatPrice: 0,
       totalTransactionCount: transaction.totalTransactionCount,
-      totalTransactionAmount: transaction.totalTransactionAmount
+      totalTransactionAmount: transaction.totalTransactionAmount,
+      vendorId: vendorStorageId === "__MISSING_VENDOR__" ? "" : vendorStorageId,
     };
 
   }
@@ -963,9 +1112,14 @@ async function groupTransactionsBySettlementDateBeforeTask(
   cutoffTimes: string[],
   standSettlementTime: string,
   allowsWeekendSettlement: boolean,
+  isHoliday: boolean,
+  weekEndDay:Array<string>,
   settlementTat: string,
   subBillerName: string,
-  merchantLegalName: string
+  merchantLegalName: string,
+  holidayList: Array<any>,
+  reportTransaction: any,
+  productName?: string | null,
 ) {
   cutoffTimes = await convertTimesTo24Hour(cutoffTimes); // e.g. [ "17:00:00" ]
   let [day, month, year] = transaction.trxn_date.split(" ")[0].split("/");
@@ -1005,36 +1159,56 @@ async function groupTransactionsBySettlementDateBeforeTask(
     applicableCutoff = standSettlementTime;
   }
 
-  // Compute final settlement date
-  let settlementDate = moment.tz(dateStr, "YYYY-MM-DD", "Asia/Kolkata").add(settlementDays, "days");
+// Compute initial settlement date after cutoff + TAT logic
+  let settlementDate = moment
+    .tz(dateStr, "YYYY-MM-DD", "Asia/Kolkata")
+    .add(settlementDays, "days");
 
-  // Adjust for weekends
-  if (!allowsWeekendSettlement) {
-    const dayOfWeek = settlementDate.day();
-    if (dayOfWeek === 6) settlementDate.add(2, "days"); // Saturday → Monday
-    else if (dayOfWeek === 0) settlementDate.add(1, "day"); // Sunday → Monday
-  }
+  // Final settlement date after holiday/weekend adjustment
+  const finalSettlementDateStr =
+    await reportTransaction.getNextWorkingDate(
+      holidayList,
+      settlementDate.format("YYYY-MM-DD"),
+      allowsWeekendSettlement,
+      isHoliday,
+      weekEndDay
+    );
 
-  const finalSettlementDateStr = settlementDate.format("YYYY-MM-DD");
+  const vendorSplit = shouldSplitFundingGroupByVendorId(transaction, productName);
+  const vendorRaw = (transaction.vendor_id ?? transaction.vendorId ?? "")
+    .toString()
+    .trim();
+  const vendorStorageId = vendorSplit
+    ? vendorRaw || "__MISSING_VENDOR__"
+    : "";
+  const vendorId =
+    vendorStorageId === "__MISSING_VENDOR__" ? "" : vendorStorageId;
+  const settlementReportKey = vendorSplit
+    ? `${finalSettlementDateStr}|${vendorStorageId}`
+    : finalSettlementDateStr;
 
+ 
   // Initialize group if needed
   if (!groupedTransactions[key]) groupedTransactions[key] = {};
   if (!groupedTransactions[key].settlementReport) groupedTransactions[key].settlementReport = {};
 
-  if (!groupedTransactions[key].settlementReport[finalSettlementDateStr]) {
-    groupedTransactions[key].settlementReport[finalSettlementDateStr] = {
+  if (!groupedTransactions[key].settlementReport[settlementReportKey]) {
+    groupedTransactions[key].settlementReport[settlementReportKey] = {
       settlementDate: `${finalSettlementDateStr} ${applicableCutoff}`,
       merchantName: merchantLegalName,
       subBillerName,
       allowsWeekendSettlement,
+      isHoliday,
+      weekEndDay,
       subBillerId: transaction.subbiller_id,
       merchantId: transaction.cp_merchant_id,
+      vendorId,
       expectedTransactionValue: transaction.is_already_reconciliation ? 0 : Number(transaction.amount),
       expectedTransactionVolume: transaction.is_already_reconciliation ? 0 : 1
     };
   } else {
-    groupedTransactions[key].settlementReport[finalSettlementDateStr].expectedTransactionValue += transaction.is_already_reconciliation ? 0 : Number(transaction.amount);
-    groupedTransactions[key].settlementReport[finalSettlementDateStr].expectedTransactionVolume += transaction.is_already_reconciliation ? 0 : 1;
+    groupedTransactions[key].settlementReport[settlementReportKey].expectedTransactionValue += transaction.is_already_reconciliation ? 0 : Number(transaction.amount);
+    groupedTransactions[key].settlementReport[settlementReportKey].expectedTransactionVolume += transaction.is_already_reconciliation ? 0 : 1;
   }
 
   return {
@@ -1047,10 +1221,15 @@ export {
   getPricingDetails,
   groupTransactionsBySettlementDate,
   groupTransactionsBySettlementDateBeforeTask,
+  buildMerchantSubVendorTaskKey,
+  buildAmcFundingKey,
+  amcVendorPartFromTransaction,
+  amcVendorPartFromMerchantGroup,
+  shouldSplitFundingGroupByVendorId,
   getAcquirerCategorySid,
   getAcquirerCategorySidSlab,
   toFindMerchantCategoryInAcquirerPercentage,
   toFindMerchantVolume,
   getAcquirerCategoryObject,
-  getPricingDetailsForVolume
+  getPricingDetailsForVolume,
 }

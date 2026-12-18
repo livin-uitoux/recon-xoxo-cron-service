@@ -379,7 +379,7 @@ class CAMS_PAY_TRANSACTION {
       if (!target) {
         mismatches.push({
           [uniqueKey]: key,
-          issue: "Missing in target data",
+          issues: ["Missing in target data"],
           correctData: src,
         });
         continue;

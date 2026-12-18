@@ -8,6 +8,7 @@ import AzureRedis from "../../../services/redis";
 const nodemailer = require("nodemailer");
 import { generateFailureEmailTemplate } from "../../../services/mailService";
 import reconTaskCreate from "../../utils/taskCreate";
+import reconTaskCreateForDmo from "../reconTaskCreateControllerForDMO/index";
 import { createProfiler } from "../../../helpers/profilingHelper";
 
 // Client is auto-connected via createPgClient helper
@@ -74,72 +75,82 @@ class CronJobController {
   }
 
   createDayToDayTask = async (req: any, res: any) => {
-    // Initialize profiling using common profiling helper
-    const profiler = createProfiler('createDayToDayTask');
+    const profiler = createProfiler("createDayToDayTask");
+    const redis = new AzureRedis();
+    let cronLockAcquired = false;
+    const cronStartTime = new Date();
+    let cronLogEntry: any;
 
     try {
-      // Step 1: Check cron privilege
+      cronLogEntry = await cronJobLog.create({
+        jobName: "createDayToDayTask",
+        apiEndpoint: "/api/v1/recon/createDayToDayTask",
+        status: "In Progress",
+        startTime: cronStartTime,
+      });
+
       const step1Start = Date.now();
       const cronPrivilege = await cronPrivileges.findOne({
         attributes: ["isActive"],
-        where: {
-          id: 2,
-        },
+        where: { id: 2 },
       });
       const mode = process.env.MODE;
-      if (mode !== 'DEV') {
-        if (!cronPrivilege || !cronPrivilege.dataValues.isActive) {
-          return res.json({
-            status: false,
-            message: "Cron job is not active",
-          });
-        }
+      if (mode !== "DEV" && (!cronPrivilege || !cronPrivilege.dataValues.isActive)) {
+        return res.json({ status: false, message: "Cron job is not active" });
       }
-      profiler.recordStep('step1_privilegeCheck', Date.now() - step1Start);
+      profiler.recordStep("step1_privilegeCheck", Date.now() - step1Start);
 
-      // Step 2: Fetch active acquirers
       const step2Start = Date.now();
-      const isActive = true;
-      const checkBankName: any = [];
       const getResult = await client.query(
         `
             SELECT *
             FROM masterschema."acquirerOnboardings" 
             WHERE "isActive" = $1;
             `,
-        [isActive]
+        [true]
       );
-      profiler.recordStep('step2_fetchAcquirers', Date.now() - step2Start);
-      profiler.addData('acquirerCount', getResult.rows.length);
+      profiler.recordStep("step2_fetchAcquirers", Date.now() - step2Start);
+      profiler.addData("acquirerCount", getResult.rows.length);
 
-      if (getResult.rows.length == 0) {
+      if (getResult.rows.length === 0) {
         return res.json({
           status: false,
           message: "Can't get acquirerOnboardings details",
         });
       }
 
-      // Step 3: Acquire Redis lock
       const step3Start = Date.now();
-      const redis = new AzureRedis();
-      const getRedisResult = await redis.setRedisKeyForTaskProcess(`cron`);
-      profiler.recordStep('step3_redisLock', Date.now() - step3Start);
+      const manualLockCheck = await redis.checkIfAnyManualTaskLocked();
+      if (!manualLockCheck?.status) {
+        profiler.recordStep("step3_redisLock", Date.now() - step3Start);
+        return res.json({
+          status: true,
+          message:
+            manualLockCheck.message ||
+            "Cron skipped: a manual task update is already in progress.",
+        });
+      }
 
+      const getRedisResult = await redis.setRedisKeyForTaskProcess("cron");
+      profiler.recordStep("step3_redisLock", Date.now() - step3Start);
       if (!getRedisResult?.status) {
         return res.json({
           status: true,
           message: "The Cron is cancel because of there have already run another Cron",
         });
       }
+      cronLockAcquired = true;
 
-      // Step 4: Process each acquirer
       const step4Start = Date.now();
+      const dedupeProductRuns = new Set<string>();
       const acquirerDetails: any[] = [];
       let totalTaskCount = 0;
+      let totalFailedTaskCount = 0;
+      let totalSkippedTaskCount = 0;
 
-      for (let index = 0; index < getResult.rows.length; index++) {
+      for (const row of getResult.rows) {
         const acquirerStartTime = Date.now();
-        const { acquirerName } = getResult.rows[index];
+        const { acquirerName } = row;
         let acquirerTaskCount = 0;
 
         const query = `
@@ -163,27 +174,42 @@ class CronJobController {
 
         try {
           const getProductResult = await client.query(query, [acquirerName]);
+          for (const productRow of getProductResult.rows) {
+            const uniqueKey = `${productRow.acquirerName}-${productRow.productName}`;
+            if (dedupeProductRuns.has(uniqueKey)) continue;
+            if (!productRow.acquirerName || !productRow.productName) continue;
+            dedupeProductRuns.add(uniqueKey);
 
-          if (getProductResult.rows.length > 0) {
-            for (let i = 0; i < getProductResult.rows.length; i++) {
-              const uniqueKey = `${getProductResult.rows[i].acquirerName}-${getProductResult.rows[i].productName}`;
-              
-              if (!checkBankName.includes(uniqueKey)) {
-                if (
-                  getProductResult.rows[i].acquirerName &&
-                  getProductResult.rows[i].productName
-                ) {
-                  checkBankName.push(uniqueKey);
-                  await reconTaskCreate.createTask(
-                    getProductResult.rows[i].acquirerName,
-                    getProductResult.rows[i].productName,
-                    0,
-                    "cron"
-                  );
-                  acquirerTaskCount++;
-                  totalTaskCount++;
-                }
+            const taskResult =
+              productRow.productName === "UPI/OFFLINE"
+                ? await reconTaskCreateForDmo.createTask(
+                  productRow.acquirerName,
+                  productRow.productName,
+                  0,
+                  "cron"
+                )
+                : await reconTaskCreate.createTask(
+                  productRow.acquirerName,
+                  productRow.productName,
+                  0,
+                  "cron"
+                );
+
+            if (taskResult?.success || taskResult?.status) {
+              acquirerTaskCount++;
+              totalTaskCount++;
+            } else {
+              const errorMessage = taskResult?.message || "Task creation failed";
+              if (errorMessage.toString().toLowerCase().includes("no transactions")) {
+                totalSkippedTaskCount++;
+              } else {
+                totalFailedTaskCount++;
               }
+              acquirerDetails.push({
+                acquirerName,
+                productName: productRow.productName,
+                error: errorMessage,
+              });
             }
           }
 
@@ -194,6 +220,7 @@ class CronJobController {
             processingTime: Date.now() - acquirerStartTime,
           });
         } catch (error: any) {
+          totalFailedTaskCount++;
           acquirerDetails.push({
             acquirerName,
             error: error.message,
@@ -201,32 +228,62 @@ class CronJobController {
           });
         }
       }
-      profiler.recordStep('step4_processAcquirers', Date.now() - step4Start);
-      profiler.addData('step4_acquirerDetails', acquirerDetails);
-      profiler.addData('taskCount', totalTaskCount);
 
-      // Step 5: Cleanup Redis lock
-      const step5Start = Date.now();
-      await redis.deleteKeyFromRedis(`task-updating-cron`);
-      profiler.recordStep('step5_cleanup', Date.now() - step5Start);
-
-      // Log success summary using profiling helper
+      profiler.recordStep("step4_processAcquirers", Date.now() - step4Start);
+      profiler.addData("step4_acquirerDetails", acquirerDetails);
+      profiler.addData("taskCount", totalTaskCount);
+      profiler.addData("failedTaskCount", totalFailedTaskCount);
+      profiler.addData("skippedTaskCount", totalSkippedTaskCount);
       profiler.logSuccess();
 
       const profileSummary = profiler.getSummary();
-      return res.json({ 
-        status: true, 
-        message: "success call create task",
+      if (cronLogEntry) {
+        await cronLogEntry.update({
+          status: totalFailedTaskCount > 0 ? "Failed" : "Completed",
+          endTime: new Date(),
+          executionTime: `${(Date.now() - cronStartTime.getTime()) / 1000} seconds`,
+          responseMessage: `Success: ${totalTaskCount}, Failed: ${totalFailedTaskCount}, Skipped: ${totalSkippedTaskCount}`,
+        });
+      }
+
+      return res.json({
+        status: totalFailedTaskCount === 0,
+        message:
+          totalFailedTaskCount > 0
+            ? "createDayToDayTask completed with partial failures"
+            : "success call create task",
         profile: {
           totalTime: profileSummary.totalTime,
           acquirerCount: profileSummary.acquirerCount,
           taskCount: profileSummary.taskCount,
-        }
+          failedTaskCount: totalFailedTaskCount,
+          skippedTaskCount: totalSkippedTaskCount,
+        },
       });
     } catch (error: any) {
-      // Log error summary using profiling helper
       profiler.logError(error);
+      if (cronLogEntry) {
+        await cronLogEntry.update({
+          status: "Failed",
+          endTime: new Date(),
+          executionTime: `${(Date.now() - cronStartTime.getTime()) / 1000} seconds`,
+          responseMessage: error?.message || "Unhandled error during createDayToDayTask",
+        });
+      }
       return res.json({ status: false, message: error.message });
+    } finally {
+      if (cronLockAcquired) {
+        const step5Start = Date.now();
+        try {
+          await redis.deleteKeyFromRedis("task-updating-cron");
+        } catch (releaseError: any) {
+          console.error(
+            "Failed to release cron Redis lock (task-updating-cron):",
+            releaseError?.message || releaseError
+          );
+        }
+        profiler.recordStep("step5_cleanup", Date.now() - step5Start);
+      }
     }
   };
 

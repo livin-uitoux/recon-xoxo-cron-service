@@ -4,6 +4,7 @@ import moment from "moment-timezone";
 import merchantAndSubBiller from "./merchantAndSubbiller";
 import acquirerCheck from "./acquirerCheck";
 import { transactionUnCompressed } from "../../helpers/generalHelper"
+import { buildMerchantSubVendorTaskKey } from "../../helpers/reconPricingCalculate";
 import AzureRedis from "../../services/redis";
 const istTimestamp = moment
   .utc()
@@ -12,6 +13,24 @@ const istTimestamp = moment
 
 class Record {
   constructor() { }
+
+  private mergeTransactionsByRef(existing: any[], incoming: any[]) {
+    const byRef = new Map<string, any>();
+    for (const txn of existing) {
+      if (txn?.camspay_ref_no) byRef.set(txn.camspay_ref_no, txn);
+    }
+    for (const txn of incoming) {
+      if (txn?.camspay_ref_no) byRef.set(txn.camspay_ref_no, txn);
+    }
+    return Array.from(byRef.values());
+  }
+
+  async updateDocumentLength(id: any, length: number) {
+    await reconRecordDetails.update(
+      { documentLength: length },
+      { where: { id } }
+    );
+  }
 
   // create Record
   async createRecord(
@@ -40,8 +59,8 @@ class Record {
     const getResult: any = await reconRecordDetails.create({
       productName,
       bankName,
-      // taskName: ` ${reconType == true ? '3W' : '2W'}_${productName}_${bankName}_${istTimestamp.split(' ')[0]}_${istTimestamp.split(' ')[1]}_${istTimestamp.split(' ')[2]}`,
-      taskName: ` ${reconType == true ? "3W" : "2W"
+      // taskName: `${reconType == true ? '3W' : '2W'}_${productName}_${bankName}_${istTimestamp.split(' ')[0]}_${istTimestamp.split(' ')[1]}_${istTimestamp.split(' ')[2]}`,
+      taskName: `${reconType == true ? "3W" : "2W"
         }_${productName}_${bankName}_${formattedDate}`,
       timeTable: [
         {
@@ -204,8 +223,8 @@ class Record {
     const getResult: any = await reconRecordDetails.create({
       productName,
       bankName,
-      // taskName: ` ${reconType == true ? '3W' : '2W'}_${productName}_${bankName}_${istTimestamp.split(' ')[0]}_${istTimestamp.split(' ')[1]}_${istTimestamp.split(' ')[2]}`,
-      taskName: ` ${reconType == true ? "3W" : "2W"
+      // taskName: `${reconType == true ? '3W' : '2W'}_${productName}_${bankName}_${istTimestamp.split(' ')[0]}_${istTimestamp.split(' ')[1]}_${istTimestamp.split(' ')[2]}`,
+      taskName: `${reconType == true ? "3W" : "2W"
         }_${productName}_${bankName}_${formattedDate}`,
       timeTable: [
         {
@@ -217,7 +236,10 @@ class Record {
       reconStatus: "initial",
       startTime: istTimestamp,
       documentLength: length,
-    });
+  
+  }
+  // , { transaction: rollback }
+);
     try {
       // console.log(getResult ," getResult . .....");
 
@@ -425,6 +447,73 @@ class Record {
     }
   };
 
+  private parseTrxnDate(dateStr: string): number {
+    if (!dateStr || typeof dateStr !== "string") return Number.POSITIVE_INFINITY;
+    const [datePart, timePart = "00:00:00"] = dateStr.trim().split(" ");
+    const [day, month, year] = datePart.split("/").map(Number);
+    const [hours = 0, minutes = 0, seconds = 0] = timePart.split(":").map(Number);
+    if (!day || !month || !year) return Number.POSITIVE_INFINITY;
+    return new Date(year, month - 1, day, hours, minutes, seconds).getTime();
+  }
+
+  /**
+   * One representative per merchant-sub-biller, taken from the transactions
+   * currently on the task. An older saved representative is not kept once
+   * that transaction is no longer in the list.
+   */
+  settlementFromTransactions = (
+    transactions: any[],
+    productName?: string,
+    fallbackSettlement?: any
+  ) => {
+    const result: any = {};
+    const fallbackFields = [
+      "settlementTat",
+      "fundingBank",
+      "beneficiaryCode",
+      "cutOffTime",
+      "allowsWeekendSettlement",
+      "isHoliday",
+      "weekEndDay",
+      "acquirerSettlementMode",
+      "merchantSettlementMode",
+      "splitFundingByVendorId",
+      "vendorFundingProductPreferences",
+      "finalSettlementDate",
+      "subBillerName",
+      "merchantLegalName",
+      "merchantDbId",
+      "subBillerDbId",
+    ];
+
+    for (const txn of transactions || []) {
+      if (!txn?.trxn_date || txn.cp_merchant_id == null || txn.subbiller_id == null) {
+        continue;
+      }
+      const key = buildMerchantSubVendorTaskKey(txn, productName);
+      const current = result[key];
+      if (
+        !current ||
+        this.parseTrxnDate(txn.trxn_date) < this.parseTrxnDate(current.trxn_date)
+      ) {
+        result[key] = { ...txn };
+      }
+    }
+
+    for (const key of Object.keys(result)) {
+      const previous = fallbackSettlement?.[key];
+      if (!previous) continue;
+      const chosen = result[key];
+      for (const field of fallbackFields) {
+        if (chosen[field] == null || chosen[field] === "") {
+          chosen[field] = previous[field];
+        }
+      }
+    }
+
+    return result;
+  };
+
   mergeByEarliestTransactionDate = (...objects: any) => {
     const result: any = {};
 
@@ -464,33 +553,39 @@ class Record {
   ) => {
     try {
       const redis = new AzureRedis();
-      let getRecord = await reconRecordDetails.findOne({
+      const backlogCards: any[] = await reconRecordDetails.findAll({
         where: {
           productName,
           bankName,
           reconStatus: "BACKLOG",
           isRefundOrCharge: isRefundOrCharge,
         },
-        order: [["createdAt", "DESC"]], // or "DESC" if you want the most recent
+        order: [["id", "ASC"]],
         raw: true,
       });
-      if (getRecord) {
-        const TRANSACTION_CREATE_VOLUME = Number(
-          process.env.TRANSACTION_CREATE_VOLUME || 0
-        );
-        if (
-          TRANSACTION_CREATE_VOLUME <
-          getRecord.documentLength + transactionCount
-        ) {
+      if (!backlogCards.length) return { check: false };
 
-          return { check: false }
-        }
+      const TRANSACTION_CREATE_VOLUME = Number(
+        process.env.TRANSACTION_CREATE_VOLUME || 0
+      );
 
-        // here check the task there have update from some where if its , the current update will cancel  
+      // Append to the first BACKLOG card that still has room.
+      // A locked card is already being written. Stop this run.
+      // Do not write the next card, and do not create a new card.
+      for (const getRecord of backlogCards) {
         const getTaskStatus: any = await redis.setRedisKeyForTaskProcess(getRecord.taskId)
         if (!getTaskStatus?.status) {
-          //  await redis.deleteKeyFromRedis(`task-updating-${getRecord.taskId}`)
-          return { check: getTaskStatus.status };
+          return { check: false, busy: true };
+        }
+
+        try {
+        if (
+          TRANSACTION_CREATE_VOLUME > 0 &&
+          Number(getRecord.documentLength || 0) + Number(newTransaction?.length || 0) >
+            TRANSACTION_CREATE_VOLUME
+        ) {
+          await redis.deleteKeyFromRedis(`task-updating-${getRecord.taskId}`);
+          continue;
         }
 
         const getTempTrans: any = await temporaryTransactionDetails.findOne({
@@ -501,56 +596,81 @@ class Record {
         });
         if (!getTempTrans) {
           await redis.deleteKeyFromRedis(`task-updating-${getRecord.taskId}`)
-          return { check: false }
+          continue;
         }
-        // check the merchant pricing there have any new or edit
+
+        const existingTransactions = await transactionUnCompressed(
+          getTempTrans.transactionDetails
+        );
+        const mergedTransactions = this.mergeTransactionsByRef(
+          existingTransactions,
+          newTransaction
+        );
+
+        if (
+          TRANSACTION_CREATE_VOLUME > 0 &&
+          mergedTransactions.length > TRANSACTION_CREATE_VOLUME
+        ) {
+          await redis.deleteKeyFromRedis(`task-updating-${getRecord.taskId}`);
+          continue;
+        }
+
         const getResultMer =
           await merchantAndSubBiller.checkMerchantAndSubForTaskUpdating(
             merchantOnboardingDetails,
             getTempTrans.merchantOnboardingDetails
           );
-        if (!getResultMer?.checkIsFalse) {
-          await redis.deleteKeyFromRedis(`task-updating-${getRecord.taskId}`)
-          return { check: getResultMer?.checkIsFalse };
-        }
-        // check the Acquirer pricing there have any new or edit
         const getResultAcq = await acquirerCheck.checkAcquirerTaskUpdating(
           aquirerOnboardingDetails,
           getTempTrans.aquirerOnboardingDetails
         );
-        if (!getResultAcq?.checkIsFalse) {
-          await redis.deleteKeyFromRedis(`task-updating-${getRecord.taskId}`)
-          return { check: getResultAcq?.checkIsFalse };
-        }
 
-        const transaction = await transactionUnCompressed(getTempTrans.transactionDetails)
-
-
+        const pricingChanged =
+          !getResultMer?.checkIsFalse || !getResultAcq?.checkIsFalse;
 
         await reconRecordDetails.update(
-          {
-            documentLength: getRecord.documentLength + transactionCount
-          },
-          { where: { id: getRecord.id } } // Update condition
+          { documentLength: mergedTransactions.length },
+          { where: { id: getRecord.id } }
         );
 
-        const groupedTransactions = await this.mergeByEarliestTransactionDate(newMerchantSettlement, getRecord.merchantSettlement);
+        const groupedTransactions = this.settlementFromTransactions(
+          mergedTransactions,
+          productName,
+          {
+            ...(getRecord.merchantSettlement || {}),
+            ...(newMerchantSettlement || {}),
+          }
+        );
 
-        await redis.deleteKeyFromRedis(getRecord.redisId)
+        if (getRecord.redisId) {
+          await redis.deleteKeyFromRedis(getRecord.redisId);
+        }
+
         return {
           check: true,
-          documentLength: getRecord.documentLength + transactionCount,
-          merchantOnboardingDetails: getResultMer.mergedData,
-          aquirerOnboardingDetails: getResultAcq.mergedData,
-          transaction: [...transaction, ...newTransaction],
+          pricingChanged,
+          documentLength: mergedTransactions.length,
+          merchantOnboardingDetails: getResultMer?.mergedData || merchantOnboardingDetails,
+          aquirerOnboardingDetails: getResultAcq?.mergedData || aquirerOnboardingDetails,
+          transaction: mergedTransactions,
           taskId: getRecord.taskId,
           id: getRecord.id,
-          merchantCount: getResultMer.merchantCount,
+          merchantCount: pricingChanged
+            ? new Set(
+                mergedTransactions.map((t: any) => t.cp_merchant_id)
+              ).size
+            : getResultMer.merchantCount,
           totalAmount: parseFloat(getRecord.totalAmount),
-          temporaryTransactionDetailsId: getRecord.temporaryTransactionDetailsId,
-          groupedTransactions
+          temporaryTransactionDetailsId:
+            getRecord.temporaryTransactionDetailsId,
+          groupedTransactions,
         };
-      } else return { check: false };
+        } catch (cardError) {
+          await redis.deleteKeyFromRedis(`task-updating-${getRecord.taskId}`);
+          throw cardError;
+        }
+      }
+      return { check: false };
     } catch (error) {
       throw error;
     }

@@ -3,8 +3,12 @@ import moment from "moment-timezone";
 import clientReport from "../../database/pgDatabaseForReport";
 import errorLogs from "./errorStore";
 import AzureRedis from "../../services/redis";
-import { getPricingDetailsForVolume } from "../../helpers/reconPricingCalculate";
-import { getAzureContainerID } from "../../helpers/generalHelper";
+import { getPricingDetailsForVolume, buildAmcFundingKey, amcVendorPartFromMerchantGroup } from "../../helpers/reconPricingCalculate";
+import {
+  getAzureContainerID,
+  getCamspayTransactionTable,
+  isCamspayUpiOfflineProduct,
+} from "../../helpers/generalHelper";
 import ReconRecordDetails from "../../database/models/reconRecordDetails";
 import uploadDynamicDB from "../cron/fetchAllCamsPayTransactions/fetchAllCamsPayTransactions";
 
@@ -15,6 +19,7 @@ interface MerchantData {
   withPricingTotalAmount: number;
   totalTransactions: number;
   settlementDate: string;
+  organization_code:string;
   beforeAddSettlementTat: string;
   subBillerId: string;
   merchant_id: string;
@@ -34,6 +39,11 @@ interface MerchantData {
   beneficiaryCode: any;
   cutOffTime: any;
   monthYear: string;
+  vendorId?: string;
+  /** @deprecated use vendorId */
+  vendor_id?: string;
+  isHoliday: boolean;
+  weekEndDay: string[];
 }
 type GroupedData = Record<string, Record<string, MerchantData>>;
 interface MerchantInsert {
@@ -72,37 +82,14 @@ interface MerchantSubData {
   expectedTransactionVolume?: number;
   expectedTransactionValue?: number;
   reconRunDate?: string;
-  withoutPricingTotalAmount: number;
-  camsPayCommercialFee: number
-}
-
-interface MerchantSubData {
-  reconId?: string;
-  merchantId?: number;
-  acquirerId?: number;
-  subBillerId?: number;
-  merchantName?: string;
-  subBillerName?: string;
-  acquirerName?: string;
-  settlementType?: string;
-  transactionVolume?: string;
-  acquirerFee?: number;
-  acquirerValueExpected?: number;
-  camsPayFee?: number;
-  settlementStatus?: string;
-  reconStatus?: string;
-  reconRunnedBy?: number;
-  createdBy?: number;
-  settledTransactionValue?: number;
-  settledTransactionVolume?: number;
-  settlementTat?: string;
-  settlementValue?: number;
-  settlementDate?: string;
-  expectedTransactionVolume?: number;
-  expectedTransactionValue?: number;
-  reconRunDate?: string;
+  withoutPricingTotalAmount?: number;
+  camsPayCommercialFee?: number;
   monthYear?: string;
   hasSplitSettlement?: boolean;
+  organization_code?: string;
+  vendorId?: string;
+  /** @deprecated use vendorId */
+  vendor_id?: string;
 }
 
 class TransactionReport {
@@ -139,6 +126,57 @@ class TransactionReport {
           endDate.toISOString().split("T")[0]
         );
 
+      type AMCData = {
+        amount: number;
+        count: number;
+        accountNo: string;
+        fundName: string;
+      };
+
+      const amcMergeData = (
+        amcCodeGetMerAndSub: Record<string, Record<string, AMCData>>,
+        oldSettlementDate: string,
+        newSettlementDate: string,
+        merchantId: string,
+        subBillerId: string,
+        vendorPart = ""
+      ) => {
+        const oldKey = buildAmcFundingKey(
+          merchantId,
+          subBillerId,
+          oldSettlementDate,
+          vendorPart
+        );
+        const newKey = buildAmcFundingKey(
+          merchantId,
+          subBillerId,
+          newSettlementDate,
+          vendorPart
+        );
+
+        for (const [code, amcData] of Object.entries(amcCodeGetMerAndSub[oldKey] ?? {})) {
+          // ensure newKey exists
+          if (!amcCodeGetMerAndSub[newKey]) {
+            amcCodeGetMerAndSub[newKey] = {};
+          }
+
+          // ✅ if code not present → initialize
+          if (!amcCodeGetMerAndSub[newKey][code]) {
+            amcCodeGetMerAndSub[newKey][code] = {
+              amount: 0,
+              count: 0,
+              accountNo: amcData.accountNo,
+              fundName: amcData.fundName
+            };
+          }
+          // ✅ merge values
+          amcCodeGetMerAndSub[newKey][code].amount += amcData.amount;
+          amcCodeGetMerAndSub[newKey][code].count += amcData.count;
+          amcCodeGetMerAndSub[newKey][code].accountNo = amcData.accountNo; // Assuming accountNo and fundName are the same for the same code
+          amcCodeGetMerAndSub[newKey][code].fundName = amcData.fundName;
+        }
+      };
+
       for (const [settlementDate, merchants] of Object.entries(
         getGroupData as GroupedData
       )) {
@@ -146,18 +184,32 @@ class TransactionReport {
           const getDate = await this.getNextWorkingDate(
             getDateList,
             merchant.settlementDate.split(" ")[0],
-            merchant.allowsWeekendSettlement
+            merchant.allowsWeekendSettlement,
+            merchant.isHoliday,
+            merchant.weekEndDay
           );
 
           const finalSettlementDate = `${getDate} ${merchant.settlementDate.split(" ")[1]
             }`;
 
-          const vendorPart = (merchant.vendorId ?? merchant.vendor_id ?? "")
-            .toString()
-            .trim();
-          const amcKey = vendorPart
-            ? `${merchant.merchant_id}-${merchant.subBillerId}-${vendorPart}-${finalSettlementDate}`
-            : `${merchant.merchant_id}-${merchant.subBillerId}-${finalSettlementDate}`;
+          const vendorPart = amcVendorPartFromMerchantGroup(merchant);
+          const amcKey = buildAmcFundingKey(
+            merchant.merchant_id,
+            merchant.subBillerId,
+            finalSettlementDate,
+            vendorPart
+          );
+          if (merchant.settlementDate !== finalSettlementDate) {
+            await amcMergeData(
+              amcCodeGetMerAndSub,
+              merchant.settlementDate,
+              finalSettlementDate,
+              merchant.merchant_id,
+              merchant.subBillerId,
+              vendorPart
+            );
+          }
+
           // Check if an entry for this merchant and subBillerId on the same date already exists
           const existingEntry = merchantBulkInsertSub1.find(
             (entry: any) =>
@@ -179,6 +231,7 @@ class TransactionReport {
               merchantId: merchant.merchant_id ?? null,
               subBillerId: merchant.subBillerId,
               monthYear: merchant.monthYear,
+              organization_code:merchant.organization_code,
               settlementDate: finalSettlementDate,
               settlementTat: merchant.settlementTat ?? null,
               merchantName: merchant.merchantName,
@@ -207,7 +260,9 @@ class TransactionReport {
           const getDate = await this.getNextWorkingDate(
             getDateList,
             merchant.settlementDate.split(" ")[0],
-            merchant.allowsWeekendSettlement
+            merchant.allowsWeekendSettlement,
+            merchant.isHoliday,
+            merchant.weekEndDay
           );
           const finalSettlementDate = `${getDate} ${merchant.settlementDate.split(" ")[1]
             }`;
@@ -244,6 +299,7 @@ class TransactionReport {
             merchantBulkInsertSub.push({
               settlementDate: finalSettlementDate,
               monthYear: merchant.monthYear,
+              organization_code:merchant.organization_code,
               merchantId: merchant.merchant_id ?? null,
               subBillerId: merchant.subBillerId,
               vendorId: merchant.vendorId ?? merchant.vendor_id ?? "",
@@ -335,27 +391,6 @@ class TransactionReport {
         }
       >();
 
-      // for (const txn of transactions) {
-      //   const merchantId = txn.merchant_id?.trim();
-      //   const subBillerId = txn.subbiller_id?.trim();
-      //   const vendorId = txn.vendor_id?.trim();
-      //   const settlementPayType = txn.payment_type_short_name?.trim();
-      //   getCamspayFerNo.set(txn.camspay_ref_no,{camspay_ref_no:txn.camspay_ref_no})
-      //    console.log({created_date:txn.created_date});
-      //   if (merchantId && subBillerId && vendorId && settlementPayType) {
-      //     const key = `${merchantId}|${subBillerId}|${vendorId}|${settlementPayType}`;
-      //     if (!uniqueMasterKeys.has(key)) {
-      //       uniqueMasterKeys.set(key, {
-      //         merchantId,
-      //         subBillerId,
-      //         vendorId,
-      //         settlementPayType,
-      //       });
-      //     }
-      //   }
-      // }
-
-
       let minCreatedDate = null;
 
       for (const txn of transactions) {
@@ -416,11 +451,9 @@ class TransactionReport {
           merchantSubBillerList
         );
 
-      // Removed: getIppoPayMerchantDetails - method not available in cron service
-      // const getIppoMerchantDetails = await uploadDynamicDB.getIppoPayMerchantDetails(
-      //   ippoMerchantDetails
-      // );
-      const getIppoMerchantDetails: any[] = []; // Stub for compatibility
+      const getIppoMerchantDetails = await uploadDynamicDB.getIppoPayMerchantDetails(
+        ippoMerchantDetails
+      );
 
       const masterMap = new Map<string, any>();
       const ippoMerchMap = new Map<string, any>();
@@ -449,16 +482,35 @@ class TransactionReport {
           // continue;
         }
 
-        if (master) {
-          // (Optional) enrich tx with master.sub_biller_name, etc.
+        // if upi_payee_vpa is null, keep settlement_type from the source transaction table.
+        // if that source settlement_type is also null, use the settlement details master.
+        const payeeVpa = rest.upi_payee_vpa;
+        const isPayeeVpaNull =
+          payeeVpa == null ||
+          String(payeeVpa).trim() === "" ||
+          String(payeeVpa).trim().toUpperCase() === "NULL";
+        const sourceSettlementType = rest.settlement_type;
+        const isSourceSettlementNull =
+          sourceSettlementType == null ||
+          String(sourceSettlementType).trim() === "" ||
+          String(sourceSettlementType).trim().toUpperCase() === "NULL";
+
+        if (!isPayeeVpaNull && master) {
           rest.settlement_type =
             master.settlement_type || rest.settlement_type || null;
+        } else if (isPayeeVpaNull && isSourceSettlementNull && master) {
+          rest.settlement_type = master.settlement_type || null;
         }
 
         if (getIppoMaster && rest.payment_type_short_name == 'QR/UPI') {
           // if transaction merchant id find in ippo camspay merchnat details table then its put as settlement type as non direct 
           rest.settlement_type = 'Non Direct Credit'
 
+        }
+
+        // if source upi_payee_vpa contains @valid then store settlement type as Direct Credit
+        if (String(rest.upi_payee_vpa ?? "").trim().toLowerCase().includes("@valid")) {
+          rest.settlement_type = "Direct Credit";
         }
 
         const data: any = getCamspayFerNo.get(tx.camspay_ref_no);
@@ -470,10 +522,11 @@ class TransactionReport {
             scheme_type = "",
             scheme_code = "",
             scheme_name = "",
-            scheme_amount = 0
+            scheme_amount = 0,
+            scheme_tid = ""
           } = data;
 
-          Object.assign(rest, { amc_code, folio, scheme_type, scheme_code, scheme_name, scheme_amount });
+          Object.assign(rest, { amc_code, folio, scheme_type, scheme_code, scheme_name, scheme_amount, scheme_tid });
         }
 
 
@@ -526,6 +579,15 @@ class TransactionReport {
 
           if ((result.rowCount ?? 0) > 0) {
             insertedTransRefNos.push(`${tx.camspay_ref_no}`);
+            try {
+              // insert amc details for record purpose only Non Direct Credit transaction 
+              if (rest.settlement_type !== 'Direct Credit')
+                await uploadDynamicDB.saveAmcRecord(rest.camspay_ref_no, rest.amc_code, rest.folio, rest.scheme_type, rest.scheme_code, rest.scheme_name, rest.scheme_amount, rest.scheme_tid)
+            } catch (error) {
+              console.log(error);
+
+            }
+
             successCount++;
           } else {
             failedCount++;
@@ -568,6 +630,15 @@ class TransactionReport {
     getAtomBank: string[],
     columnName: any[]
   ) => {
+    const vendorIds = (vendorId || "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter(Boolean);
+
+    if (vendorIds.length === 0) {
+      throw new Error("Vendor ID is required for transaction fetch.");
+    }
+
     // Convert getAtomBank values to lowercase
     const getAtomBankLower = getAtomBank.map((bank) => bank.toLowerCase());
 
@@ -580,6 +651,8 @@ class TransactionReport {
     const getTemplate = [
       "merchant_id AS cp_merchant_id",
       "subbiller_id",
+      "vendor_id",
+      "payment_type_short_name",
       "refund_status",
       "refund_amount",
       "customer_ref_no",
@@ -601,6 +674,10 @@ class TransactionReport {
       "scheme_code",
       "scheme_name",
       "scheme_amount",
+      "organization_code",
+      "currency",
+      "is_foreign",
+      "card_subtypecategory",
     ];
 
     // Ensure required fields are included in columnName
@@ -613,12 +690,13 @@ class TransactionReport {
     );
 
     try {
+      const sourceTable = getCamspayTransactionTable(productName);
       // **Step 1:** Get actual column names from the database
       const columnQuery = `
       SELECT column_name
       FROM information_schema.columns
       WHERE table_schema = 'reportschema' 
-      AND table_name = 'reportTransactionsNonDirect';
+      AND table_name = '${sourceTable}';
     `;
 
       const { rows: columnRows } = await clientReport.query(columnQuery);
@@ -675,16 +753,16 @@ class TransactionReport {
           ELSE NULL 
         END AS refund_date
 
-      FROM reportschema."reportTransactionsNonDirect"
+      FROM reportschema."${sourceTable}"
       WHERE 
-        vendor_id = $1
+        vendor_id = ANY($1)
         AND trxn_status NOT IN ('INPROGRESS')
         AND settlement_type = 'Non Direct Credit'
         ${productName === "UPI1"
           ? `AND payment_type_short_name IN ($2, 'QR/UPI')`
           : `AND payment_type_short_name = $2`
         }
-        AND recon_status = 'QUEUE'
+        AND recon_status IN ('QUEUE', 'IN PROGRESS')
         AND trxn_date IS NOT NULL
         AND trxn_date > NOW() - INTERVAL '${TRXN_INTERVAL_TO_GET}'
         AND created_date >= DATE '${createdStart} 00:00:00'
@@ -697,23 +775,23 @@ class TransactionReport {
       LIMIT ${batchSize};
     `;
 
-      const queryParams = [vendorId, productName, ...getAtomBankLower];
+      const queryParams = [vendorIds, productName, ...getAtomBankLower];
       // Step 4: Count query
       const { rows } = await clientReport.query(query, queryParams);
 
 
       const countQuery = `
       SELECT COUNT(*) AS total_count
-      FROM reportschema."reportTransactionsNonDirect"
+      FROM reportschema."${sourceTable}"
       WHERE 
-        vendor_id = $1
+        vendor_id = ANY($1)
         AND trxn_status NOT IN ('INPROGRESS')
         AND settlement_type = 'Non Direct Credit'
         ${productName === "UPI1"
           ? `AND payment_type_short_name IN ($2,'QR/UPI')`
           : `AND payment_type_short_name = $2`
         }
-        AND recon_status = 'QUEUE'
+        AND recon_status IN ('QUEUE', 'IN PROGRESS')
         AND trxn_date IS NOT NULL
         AND trxn_date > NOW() - INTERVAL '${TRXN_INTERVAL_TO_GET}'
         AND created_date >= DATE '${createdStart} 00:00:00'
@@ -723,18 +801,179 @@ class TransactionReport {
 
 
       const { rows: count } = await clientReport.query(countQuery, [
-        vendorId,
+        vendorIds,
         productName,
       ]);
       const totalCount = parseInt(count[0].total_count, 10);
-
-      console.log("cron Total Count:", totalCount);
 
       return { rows, totalCount, createdStart, createdEnd };
     } catch (error) {
       console.error("Error fetching data:", error);
       throw error;
     }
+  };
+
+  /**
+   * Same report window / table as getCampsData & getCampsDataForManuelTask.
+   * Used only to detect vendor_id values excluded by the existing vendor_id = ANY(...) filter.
+   */
+  auditQueueVendorIdGapsForTaskCreate = async (
+    productName: string,
+    acquirerName: string,
+    configuredVendorIds: string,
+    taskType: "cron" | "manuel",
+    merchantId?: (string | number) | (string | number)[],
+    subBillerId?: (string | number) | (string | number)[],
+    getAtomBank?: string[]
+  ): Promise<{
+    gaps: Array<{
+      vendorId: string;
+      merchantId: string;
+      subBillerId: string;
+      transactionCount: number;
+      message: string;
+    }>;
+    summary: string;
+    configuredVendors: string[];
+  }> => {
+    const flattenIfNested = (input?: (string | number) | (string | number)[]) => {
+      if (input === undefined || input === null) return [] as (string | number)[];
+      if (Array.isArray(input) && Array.isArray(input[0])) {
+        return input.flat() as (string | number)[];
+      }
+      return Array.isArray(input) ? input : [input];
+    };
+
+    const configuredVendors = (configuredVendorIds || "")
+      .split(",")
+      .map((v) => v.trim())
+      .filter(Boolean);
+
+    // Legacy / manual path: no vendor filter on fetch when acquirer has no vendor IDs configured.
+    if (configuredVendors.length === 0) {
+      return { gaps: [], summary: "", configuredVendors: [] };
+    }
+
+    const configuredSet = new Set(configuredVendors);
+
+    const TRXN_INTERVAL_TO_GET = process.env.TRXN_INTERVAL_TO_GET || "5 day";
+    const days = parseInt(TRXN_INTERVAL_TO_GET.split(" ")[0], 10);
+    const now = moment().tz("Asia/Kolkata");
+    const startDate = now.clone().subtract(days, "days");
+    const createdStart = startDate.startOf("month").format("YYYY-MM-DD");
+    const createdEnd = now
+      .clone()
+      .endOf("month")
+      .add(1, "day")
+      .startOf("day")
+      .format("YYYY-MM-DD");
+
+    const sourceTable = getCamspayTransactionTable(productName);
+    const merchantIds = flattenIfNested(merchantId);
+    const subBillerIds = flattenIfNested(subBillerId);
+    const getAtomBankLower =
+      taskType === "cron"
+        ? (getAtomBank || []).map((b) => String(b).toLowerCase())
+        : [];
+
+    const productFilter =
+      productName === "UPI1"
+        ? `payment_type_short_name IN ($1, 'QR/UPI')`
+        : `payment_type_short_name = $1`;
+
+    let query = `
+      SELECT
+        COALESCE(NULLIF(TRIM(vendor_id), ''), '') AS vendor_id,
+        merchant_id::text AS merchant_id,
+        subbiller_id::text AS subbiller_id,
+        COUNT(*)::int AS transaction_count
+      FROM reportschema."${sourceTable}"
+      WHERE ${productFilter}
+        AND settlement_type = 'Non Direct Credit'
+        AND recon_status IN ('QUEUE', 'IN PROGRESS')
+        AND trxn_date IS NOT NULL
+        AND trxn_date > NOW() - INTERVAL '${TRXN_INTERVAL_TO_GET}'
+        AND created_date >= DATE '${createdStart} 00:00:00'
+        AND created_date < DATE '${createdEnd} 00:00:00'
+        AND trxn_status NOT IN ('INPROGRESS')
+    `;
+
+    const queryParams: (string | number | (string | number)[])[] = [productName];
+
+    if (taskType === "manuel") {
+      if (merchantIds.length > 0) {
+        query += ` AND merchant_id = ANY($${queryParams.length + 1})`;
+        queryParams.push(merchantIds);
+      }
+      if (subBillerIds.length > 0) {
+        query += ` AND subbiller_id = ANY($${queryParams.length + 1})`;
+        queryParams.push(subBillerIds);
+      }
+    }
+
+    if (getAtomBankLower.length > 0) {
+      const bankPlaceholders = getAtomBankLower
+        .map((_, i) => `$${queryParams.length + i + 1}`)
+        .join(", ");
+      query += ` AND LOWER(bank_name) IN (${bankPlaceholders})`;
+      queryParams.push(...getAtomBankLower);
+    }
+
+    query += `
+      GROUP BY COALESCE(NULLIF(TRIM(vendor_id), ''), ''), merchant_id, subbiller_id
+      HAVING COUNT(*) > 0
+    `;
+
+    const { rows } = await clientReport.query(query, queryParams);
+    const configuredLabel = configuredVendors.join(", ");
+    const gaps: Array<{
+      vendorId: string;
+      merchantId: string;
+      subBillerId: string;
+      transactionCount: number;
+      message: string;
+    }> = [];
+
+    for (const row of rows) {
+      const rawVendor = String(row.vendor_id ?? "").trim();
+      // Match existing fetch: vendor_id = ANY(configuredVendors) — case-sensitive, non-blank.
+      const isConfigured = rawVendor !== "" && configuredSet.has(rawVendor);
+      if (isConfigured) continue;
+
+      const displayVendor = rawVendor === "" ? "(blank)" : rawVendor;
+      const merchant = String(row.merchant_id ?? "");
+      const subBiller = String(row.subbiller_id ?? "");
+      const count = Number(row.transaction_count) || 0;
+
+      const message =
+        rawVendor === ""
+          ? `Transaction(s) with blank vendor_id (${count} transaction(s)) for merchant ${merchant} / sub-biller ${subBiller}. ` +
+            `Add vendor mapping in Masters → Products & Acquirer (Product: ${productName}, Acquirer: ${acquirerName}) or fix source vendor_id. ` +
+            `Configured vendor ID(s) for this task: ${configuredLabel}.`
+          : `Unconfigured Vendor ID "${rawVendor}" on ${count} transaction(s) for merchant ${merchant} / sub-biller ${subBiller}. ` +
+            `Add Product "${productName}", Acquirer "${acquirerName}", Vendor ID "${rawVendor}" in Masters → Products & Acquirer (Active). ` +
+            `Configured vendor ID(s) for this task: ${configuredLabel}.`;
+
+      gaps.push({
+        vendorId: displayVendor,
+        merchantId: merchant,
+        subBillerId: subBiller,
+        transactionCount: count,
+        message,
+      });
+    }
+
+    const summary =
+      gaps.length > 0
+        ? gaps
+            .map(
+              (g) =>
+                `${g.vendorId} (${g.transactionCount} txn${g.transactionCount === 1 ? "" : "s"})`
+            )
+            .join("; ")
+        : "";
+
+    return { gaps, summary, configuredVendors };
   };
 
   getCampsDataForManuelTask = async (
@@ -756,16 +995,12 @@ class TransactionReport {
       return Array.isArray(input) ? input : [input];
     };
 
-    // Convert getAtomBank values to lowercase
-    let getAtomBankLower: string[] = [];
-    // if (getAtomBank) {
-    //   getAtomBankLower = getAtomBank.map((bank) => bank.toLowerCase());
-    // }
-
     // Define required fields that must always be included
     const getTemplate: string[] = [
       "merchant_id AS cp_merchant_id",
       "subbiller_id",
+      "vendor_id",
+      "payment_type_short_name",
       "refund_status",
       "refund_amount",
       "customer_ref_no",
@@ -787,6 +1022,10 @@ class TransactionReport {
       "scheme_code",
       "scheme_name",
       "scheme_amount",
+      "organization_code",
+      "currency",
+      "is_foreign",
+      "card_subtypecategory",
     ];
 
     let finalColumns: string[] = Array.from(
@@ -797,12 +1036,13 @@ class TransactionReport {
     );
 
     try {
+      const sourceTable = getCamspayTransactionTable(productName);
       // Step 1: Get actual column names from the database
       const columnQuery = `
         SELECT column_name
         FROM information_schema.columns
         WHERE table_schema = 'reportschema' 
-        AND table_name = 'reportTransactionsNonDirect';
+        AND table_name = '${sourceTable}';
       `;
       const { rows: columnRows } = await clientReport.query(columnQuery);
       const validColumns: string[] = columnRows.map(
@@ -853,11 +1093,11 @@ class TransactionReport {
             THEN TO_CHAR(refund_date, 'DD/MM/YYYY HH24:MI:SS')
             ELSE NULL 
           END AS refund_date
-        FROM reportschema."reportTransactionsNonDirect"
+        FROM reportschema."${sourceTable}"
         WHERE 
-            ${productName == 'UPI1' ? `payment_type_short_name in ($1,'QR/UPI')` : `payment_type_short_name = $1`}
+            payment_type_short_name = $1
             AND settlement_type = 'Non Direct Credit'
-            AND recon_status = 'QUEUE'
+            AND recon_status IN ('QUEUE', 'IN PROGRESS')
             AND trxn_date IS NOT NULL
             AND trxn_date > NOW() - INTERVAL '${TRXN_INTERVAL_TO_GET}' 
             AND created_date >= DATE '${createdStart} 00:00:00'
@@ -868,6 +1108,11 @@ class TransactionReport {
       const queryParams: (string | number | (string | number)[])[] = [
         productName,
       ];
+
+      const vendorIds = (vendorId || "")
+        .split(",")
+        .map((id) => id.trim())
+        .filter(Boolean);
 
       if (merchantId.length > 0) {
         query += ` AND merchant_id = ANY($${queryParams.length + 1})`;
@@ -880,48 +1125,43 @@ class TransactionReport {
       }
 
       if (vendorId) {
-        query += ` AND vendor_id = $${queryParams.length + 1}`;
-        queryParams.push(vendorId);
+        query += ` AND vendor_id = ANY($${queryParams.length + 1})`;
+        queryParams.push(vendorIds);
       }
-
-      // temp off 11-09-2025 
-      // if (getAtomBankLower.length > 0) {
-      //   const bankPlaceholders = getAtomBankLower
-      //     .map((_, i) => `$${queryParams.length + 1 + i}`)
-      //     .join(", ");
-      //   query += ` AND LOWER(bank_name) IN (${bankPlaceholders})`;
-      //   queryParams.push(...getAtomBankLower);
-      // }
 
       query += ` LIMIT ${batchSize}`;
 
       // Step 5: Build count query
       let countQuery = `
         SELECT COUNT(*) AS total_count
-        FROM reportschema."reportTransactionsNonDirect"
+        FROM reportschema."${sourceTable}"
         WHERE 
-          vendor_id = $1
-          AND settlement_type = 'Non Direct Credit'
-         ${productName == 'UPI1' ? `AND payment_type_short_name in ($2,'QR/UPI')` : `AND payment_type_short_name = $2`}
-          AND recon_status = 'QUEUE'
+          settlement_type = 'Non Direct Credit'
+         ${productName == 'UPI1' ? `AND payment_type_short_name in ($1,'QR/UPI')` : `AND payment_type_short_name = $1`}
+          AND recon_status IN ('QUEUE', 'IN PROGRESS')
           AND trxn_date IS NOT NULL
-          AND merchant_id = ANY($3)
-          AND subbiller_id = ANY($4)
+          AND merchant_id = ANY($2)
+          AND subbiller_id = ANY($3)
           AND trxn_date >= NOW() - INTERVAL '${TRXN_INTERVAL_TO_GET}'  
           AND created_date >= DATE '${createdStart} 00:00:00'
           AND created_date < DATE '${createdEnd} 00:00:00'
           AND trxn_status NOT IN ('INPROGRESS')
     `;
 
-      const { rows: count } = await clientReport.query(countQuery, [
-        vendorId,
+      const countQueryParams: (string | number | (string | number)[])[] = [
         productName,
         merchantId,
         subBillerId,
-      ]);
+      ];
+
+      if (vendorIds.length > 0) {
+        countQuery += ` AND vendor_id = ANY($${countQueryParams.length + 1})`;
+        countQueryParams.push(vendorIds);
+      }
+
+      const { rows: count } = await clientReport.query(countQuery, countQueryParams);
       const totalCount = parseInt(count[0].total_count, 10);
 
-      console.log({ query, vendorId, productName });
       const { rows } = await clientReport.query(query, queryParams);
       console.log("manual Total Count:", totalCount);
       return { rows, totalCount, createdStart, createdEnd };
@@ -1092,6 +1332,8 @@ class TransactionReport {
       );
 
       const amcCodeMerAndSub = merchantBulkInsert.map((m: any) => JSON.stringify([m.amcCodeMerAndSub]))
+      const organizationCodes = merchantBulkInsert.map(
+        (m: any) => m.organization_code || null )
       const vendorIds = merchantBulkInsert.map((m: any) =>
         String(m.vendorId ?? m.vendor_id ?? "").trim()
       );
@@ -1102,7 +1344,7 @@ class TransactionReport {
        "noOfTransactions", "settlementAmount", "fundingStatus", "reconId", 
        "subBillerName", "subBillerId", "fundingVolume", "reconRunBy", "escrowId", 
        "beneficiaryCode", "payment_type_short_name", "transMonthAndYear", "vendorId",
-       "reconRecordDetails","amcCodeMerAndSub","createdAt", "updatedAt")  
+       "reconRecordDetails","amcCodeMerAndSub","organizationCode","createdAt", "updatedAt")
       SELECT *, NOW(), NOW() FROM unnest(
         $1::int[], 
         $2::timestamptz[], 
@@ -1122,13 +1364,14 @@ class TransactionReport {
         $16::text[],
         $17::text[],
         $18::jsonb[],
-        $19::jsonb[]
+        $19::jsonb[],
+        $20::text[]
       ) AS t(
         "merchantId", "settlementDate", "settlementTat", "merchantName", 
         "noOfTransactions", "settlementAmount", "fundingStatus", "reconId", 
         "subBillerName", "subBillerId", "fundingVolume", "reconRunBy", "escrowId", 
         "beneficiaryCode", "payment_type_short_name", "transMonthAndYear", "vendorId",
-        "reconRecordDetails","amcCodeMerAndSub"
+        "reconRecordDetails","amcCodeMerAndSub","organizationCode"
       )
       ON CONFLICT ("merchantId", "subBillerId", "settlementDate", "fundingStatus", "payment_type_short_name", "vendorId") DO UPDATE
       SET 
@@ -1147,6 +1390,7 @@ class TransactionReport {
             WHEN "fundingReport"."reconRecordDetails" IS NULL THEN EXCLUDED."reconRecordDetails"
             ELSE "fundingReport"."reconRecordDetails" || EXCLUDED."reconRecordDetails"
           END,
+        "organizationCode" = EXCLUDED."organizationCode",
         "amcCodeMerAndSub" = CASE 
             WHEN "fundingReport"."amcCodeMerAndSub" IS NULL THEN EXCLUDED."amcCodeMerAndSub"
             ELSE "fundingReport"."amcCodeMerAndSub" || EXCLUDED."amcCodeMerAndSub"
@@ -1173,8 +1417,9 @@ class TransactionReport {
         product,
         monthYear,
         vendorIds,
-        reconRecordDetails, // 👈 the new field
-        amcCodeMerAndSub
+        reconRecordDetails,
+        amcCodeMerAndSub,
+        organizationCodes,
       ]);
 
       return res.rows;
@@ -1335,7 +1580,6 @@ class TransactionReport {
           ),
           filteredBatch.map((m) => productName),
           filteredBatch.map((m) => m.monthYear ?? ""),
-          // reconRecordDetails
           filteredBatch.map((m) => {
             if (!m.reconId) return null;
             return JSON.stringify([
@@ -1357,11 +1601,11 @@ class TransactionReport {
           filteredBatch.map((m) =>
             m.hasSplitSettlement === true ? true : false
           ),
+          filteredBatch.map((m) => m.organization_code || null),
           filteredBatch.map((m) =>
             String(m.vendorId ?? m.vendor_id ?? "").trim()
-          )
+          ),
         ];
-
 
         const query = `
         INSERT INTO reportschema."settlementReport" 
@@ -1374,7 +1618,7 @@ class TransactionReport {
           "settlementValue", "settlementDate", "expectedTransactionVolume", 
           "expectedTransactionValue", "reconRunDate", "payment_type_short_name",
           "transMonthAndYear", "reconRecordDetails","today_settlement_status","without_pricing_total_amount",
-          "cams_pay_commercial_fee","hasSplitSettlement","vendorId"
+          "cams_pay_commercial_fee","hasSplitSettlement","organizationCode","vendorId"
         ) 
         SELECT * FROM unnest(
           $1::text[], $2::int[], $3::int[], $4::int[], $5::text[], 
@@ -1383,9 +1627,9 @@ class TransactionReport {
           $13::text[], $14::text[], $15::text[], $16::text[],
           $17::numeric[], $18::numeric[], $19::text[], $20::numeric[],
           $21::timestamptz[], $22::numeric[], $23::numeric[], $24::timestamptz[],
-          $25::text[], $26::text[], $27::jsonb[],$28::text[], $29::numeric[],$30::numeric[],$31::boolean[],$32::text[]
+          $25::text[], $26::text[], $27::jsonb[],$28::text[], $29::numeric[],$30::numeric[],$31::boolean[],$32::text[],$33::text[]
         )
-        ON CONFLICT ("settlementDate","settlementStatus","merchantId", "subBillerId","payment_type_short_name","vendorId")  
+        ON CONFLICT ("settlementDate","settlementStatus","merchantId", "subBillerId","payment_type_short_name","vendorId") 
         DO UPDATE SET 
           "reconId" = EXCLUDED."reconId",
           "merchantId" = EXCLUDED."merchantId",
@@ -1431,9 +1675,9 @@ class TransactionReport {
                     WHEN "settlementReport"."hasSplitSettlement" = true 
                     THEN "settlementReport"."hasSplitSettlement"
                     ELSE EXCLUDED."hasSplitSettlement"
-                  END;
+                  END,
+         "organizationCode" = EXCLUDED."organizationCode";
       `;
-        // "reconStatus" = EXCLUDED."reconStatus",
         await clientReport.query(query, values);
         console.log(
           `✅ Inserted ${filteredBatch.length} records (deduped from ${batch.length})`
@@ -1441,11 +1685,12 @@ class TransactionReport {
       }
     } catch (error: any) {
       console.error("❌ Bulk Insert Error:", error);
-      throw error;
     }
   };
 
   bulkInsertWithDispute = async (merchantAndSub: any, clientReport: any) => {
+    // exceptionReport is unused; skip all inserts into reportschema."exceptionReport".
+    return;
     try {
       const todayIST = new Date().toISOString(); // Ensure correct timestamp format
       const values = [
@@ -1517,54 +1762,89 @@ class TransactionReport {
     return array;
   }
 
+  async getHolidaysInRangeMonthData() {
+    const moment = require("moment");
+    const holidayStartDate = moment()
+      .subtract(1, "month")
+      .startOf("month")
+      .format("YYYY-MM-DD");
+ 
+    const holidayEndDate = moment()
+      .add(1, "month")
+      .endOf("month")
+      .format("YYYY-MM-DD");
+ 
+    const holidayList = await this.getHolidaysInRange(
+      holidayStartDate,
+      holidayEndDate
+    );
+ 
+    return holidayList;
+  }
+
   public async getNextWorkingDate(
     getDateList: string[],
     dateString: string,
-    allowsWeekendSettlement: boolean
+    allowsWeekendSettlement: boolean,
+    isHoliday: boolean | null,
+    weekEndDay: any
   ): Promise<string> {
-    if (!dateString) {
-      console.log("Empty date string");
-      return "";
+ 
+    if (!dateString) return "";
+ 
+    let weekEndDayArray: string[] = [];
+ 
+    if (Array.isArray(weekEndDay)) {
+      weekEndDayArray = weekEndDay.map(d => d.toLowerCase());
+    } else if (typeof weekEndDay === "string") {
+      weekEndDayArray = weekEndDay
+        .replace("{", "")
+        .replace("}", "")
+        .split(",")
+        .map(d => d.trim().toLowerCase())
+        .filter(Boolean);
     }
-
-    let holidays = [...getDateList]; // Clone to avoid mutation
+ 
+    if (weekEndDayArray.length === 0) {
+      weekEndDayArray = ["sat"];
+    }
+ 
+    const holidays = getDateList || [];
     let nextDate = new Date(dateString);
-
+ 
     while (true) {
-
-      const formattedDate = nextDate.toISOString().split("T")[0]; // YYYY-MM-DD format
-      const getAgainDateListCheck1 = await this.getHolidaysInRange(
-        formattedDate,
-        formattedDate
-      );
-
-      if (getAgainDateListCheck1.length > 0) {
-        // Add unique new holidays only
-        holidays = [...new Set([...holidays, ...getAgainDateListCheck1])];
-
+      const formattedDate = nextDate.toISOString().split("T")[0];
+ 
+      let todayIsHoliday = false;
+ 
+      if (isHoliday === true || isHoliday === null) {
+        todayIsHoliday = holidays.includes(formattedDate);
       }
-      const isHoliday = holidays.includes(formattedDate);
-      const isWeekend =
-        !allowsWeekendSettlement &&
-        (nextDate.getDay() === 6 || nextDate.getDay() === 0); // Sat=6, Sun=0
-
-      if (!isHoliday && !isWeekend) {
-        // ✅ Found working day
+ 
+      if (todayIsHoliday) {
+        nextDate.setDate(nextDate.getDate() + 1);
+        continue;
+      }
+ 
+      const day = nextDate.getDay();
+      let todayIsWeekend = false;
+ 
+      if (!allowsWeekendSettlement) {
+        todayIsWeekend = day === 0 || day === 6;
+      } else {
+        if (day === 6 && !weekEndDayArray.includes("sat")) {
+          todayIsWeekend = true;
+        }
+ 
+        if (day === 0 && !weekEndDayArray.includes("sun")) {
+          todayIsWeekend = true;
+        }
+      }
+ 
+      if (!todayIsWeekend) {
         return formattedDate;
       }
-
-      // ⏩ Move to next day
       nextDate.setDate(nextDate.getDate() + 1);
-
-      // 🔁 Fetch new holidays (if any)
-      const getAgainDateList = await this.getHolidaysInRange(
-        formattedDate,
-        formattedDate
-      );
-      if (getAgainDateList.length > 0) {
-        // Add unique new holidays only
-        holidays = [...new Set([...holidays, ...getAgainDateList])];
-      }
     }
   }
 
@@ -1601,7 +1881,9 @@ class TransactionReport {
           const getDate = await this.getNextWorkingDate(
             getDateList,
             date.split(" ")[0],
-            data.allowsWeekendSettlement
+            data.allowsWeekendSettlement,
+            data.isHoliday,
+            data.weekEndDay
           );
           settlementDate.push(`${getDate} ${date.split(" ")[1]}`);
         });
@@ -1611,6 +1893,8 @@ class TransactionReport {
       if (data.serviceId) delete data.serviceId;
       if (data.settlementDate) delete data.settlementDate;
       if (data.allowsWeekendSettlement) delete data.allowsWeekendSettlement;
+      if (data.isHoliday) delete data.isHoliday;
+      if (data.weekEndDay) delete data.weekEndDay;
 
       // ✅ Extract the dynamic pricing rule key
       const dynamicKey = Object.keys(data)[0]; // This dynamically accesses the first key in data

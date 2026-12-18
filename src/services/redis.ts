@@ -524,25 +524,24 @@ export default class AzureRedis {
 
   setRedisKeyForTaskProcess = async (taskId: string) => {
     try {
-      // connect to Azure redis server
-      //  if (!client ) 
       await connectRedis();
       const lockKey = `task-updating-${taskId}`;
+      const lockTtlSeconds =
+        taskId === "cron" || taskId === "taskConsolidation" ? 7200 : 900;
 
-      const isTaskRunning = await client.get(lockKey);
-      
-      if (isTaskRunning) {
+      // Atomic lock: only one replica can acquire (SET NX). Safe with min replicas > 1.
+      const acquired = await client.set(lockKey, "locked", {
+        NX: true,
+        EX: lockTtlSeconds,
+      });
+
+      if (!acquired) {
         console.log(`⚠️ Task ${taskId} is already being processed`);
         return {
           status: false,
           message: `Task ${taskId} is already being processed. Please wait until it completes.`,
         };
       }
-
-
-      // Set lock with expiration of  15 minutes (900 seconds)
-      await client.set(lockKey, "locked", { EX: taskId == 'cron' ? 7200 : 900 });
-
 
       return {
         status: true,
@@ -564,13 +563,13 @@ export default class AzureRedis {
       const lockKey = `task-updating-${taskId}`;
 
       const isTaskRunning = await client.get(lockKey);
-      
-      // if (isTaskRunning) {
-      //   return {
-      //     status: false,
-      //     message: `The Cron Job is already being processed. Please wait until it completes.`,
-      //   };
-      // }
+
+      if (isTaskRunning) {
+        return {
+          status: false,
+          message: `The Cron Job is already being processed. Please wait until it completes.`,
+        };
+      }
 
       return { status: true, message: 'There have no cron job is running .' }
 
@@ -580,5 +579,36 @@ export default class AzureRedis {
         message: error.message || 'Something went wrong ',
       };
     }
-  }
+  };
+
+  /**
+   * Check if any manual task update is locked in Redis (task-updating-manuel-*).
+   * Used by cron to avoid running when a manual task is already in progress (prevents duplicates).
+   */
+  checkIfAnyManualTaskLocked = async (): Promise<{ status: boolean; message: string; lockedKeys?: string[] }> => {
+    try {
+      await connectRedis();
+      const pattern = 'task-updating-manuel-*';
+      const keys = await client.keys(pattern);
+
+      if (keys && keys.length > 0) {
+        console.log(`⚠️ Cron skipped: manual task(s) already in progress: ${keys.join(', ')}`);
+        return {
+          status: false,
+          message: 'A manual task update is already in progress. Cron skipped to avoid duplicate processing.',
+          lockedKeys: keys,
+        };
+      }
+      return {
+        status: true,
+        message: 'No manual task lock found.',
+      };
+    } catch (error: any) {
+      console.error('Error checking manual task locks:', error);
+      return {
+        status: false,
+        message: error?.message || 'Failed to check manual task locks.',
+      };
+    }
+  };
 }

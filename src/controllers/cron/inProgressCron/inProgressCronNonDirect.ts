@@ -15,6 +15,19 @@ const { Op } = require("sequelize");
 
 const daysOfInterval = "3 days";
 
+const toIstDay = (value: Date | string) =>
+  new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date(value));
+
+const addCalendarDays = (day: string, days: number) => {
+  const [year, month, date] = day.split("-").map(Number);
+  return new Date(Date.UTC(year, month - 1, date + days)).toISOString().slice(0, 10);
+};
+
 const emergencyEmail = JSON.parse(process.env.EMERGENCY_EMAIL1 || "[]");
 const checkColumnNameForInprogress: string[] = JSON.parse(process.env.CHECK_COLUMN_NAME_FOR_INPROGRESS || "[]")
 interface MailOptions {
@@ -43,15 +56,16 @@ class CAMS_PAY_TRANSACTION {
   }
 
   private async run(req: any, res: any) {
+    const jobStarted = Date.now();
     try {
       console.log("🚀 InprogressToCaptured Non Direct job started");
 
       await this.execute(req, res);
 
-      console.log("✅ InprogressToCaptured Non Direct job completed");
+      console.log(`[Non Direct] JOB finished. Total time: ${Date.now() - jobStarted} ms`);
     } catch (err: any) {
-      console.error("❌ InprogressToCaptured Non Direct job failed:", err);
-      
+      console.error(`[Non Direct] JOB failed. Total time: ${Date.now() - jobStarted} ms`, err);
+
       // Send error email to prevent container crash
       try {
         if (process.env.MODE !== 'DEV') {
@@ -128,7 +142,7 @@ class CAMS_PAY_TRANSACTION {
       //helper function based on trxn_status
       const conditionBasedType = async (conditionType: string) => {
         let count = 1;
-        const batchSize = 2000; // adjust as needed
+        const batchSize = 20000; // adjust as needed
         let lastCreatedDate: string | null = null;
         let lastCamspayRefNo: string | null = null;
 
@@ -160,6 +174,15 @@ class CAMS_PAY_TRANSACTION {
               AND trxn_date > NOW() - INTERVAL '${daysOfInterval}'
             `;
 
+          const today = toIstDay(new Date());
+          const windowDays = Number(String(daysOfInterval).split(" ")[0]) || 3;
+          const fromDay = addCalendarDays(today, -windowDays);
+          const toDay = addCalendarDays(today, 1);
+          condition += `
+            AND created_date >= DATE '${fromDay} 00:00:00'
+            AND created_date < DATE '${toDay} 00:00:00'
+          `;
+
           if (lastCreatedDate && lastCamspayRefNo) {
             condition += ` AND (created_date, camspay_ref_no) > ($1, $2)`;
             params.push(lastCreatedDate, lastCamspayRefNo);
@@ -190,10 +213,12 @@ class CAMS_PAY_TRANSACTION {
             LIMIT ${batchSize}
           `;
 
+          const selectStarted = Date.now();
           const { rows: getInProTrans } = await pgDatabaseForReport.query(
             query,
             params
           );
+          console.log(`[Non Direct] SELECT finished. Type: ${conditionType}. Time: ${Date.now() - selectStarted} ms. Rows: ${getInProTrans.length}`);
 
           if (!getInProTrans || getInProTrans.length === 0) {
             console.log("All transactions processed.");
@@ -283,7 +308,7 @@ class CAMS_PAY_TRANSACTION {
 
     } catch (error: any) {
       console.error("Error in InprogressToCaptured execute:", error);
-      
+
       // Send error email
       try {
         if (process.env.MODE !== 'DEV') {
@@ -303,7 +328,7 @@ class CAMS_PAY_TRANSACTION {
       } catch (emailError) {
         console.error('❌ Failed to send error email:', emailError);
       }
-      
+
       // Re-throw to be caught by run() method
       throw error;
     }
@@ -326,7 +351,7 @@ class CAMS_PAY_TRANSACTION {
       });
     } catch (error: any) {
       console.error("❌ Error in InprogressToCaptured Non Direct route handler:", error);
-      
+
       // Send error email
       try {
         if (process.env.MODE !== 'DEV') {
@@ -346,7 +371,7 @@ class CAMS_PAY_TRANSACTION {
       } catch (emailError) {
         console.error('❌ Failed to send error email:', emailError);
       }
-      
+
       // Return error response instead of crashing
       return res.status(500).json({
         success: false,
@@ -360,7 +385,7 @@ class CAMS_PAY_TRANSACTION {
     try {
       await client.query('BEGIN');
 
-      //Get matching columns between Direct & NonDirect
+      //Get matching columns between Direct & Non Direct
       const columnQuery = `
       SELECT d.column_name
       FROM information_schema.columns d
@@ -577,14 +602,27 @@ class CAMS_PAY_TRANSACTION {
         .join(", ");
 
       //condition based on trxn_status
+      const batchDays = transactions
+        .map((tx: any) => (tx.created_date ? toIstDay(tx.created_date) : ""))
+        .filter((day: string) => /^\d{4}-\d{2}-\d{2}$/.test(day))
+        .sort();
+      const dayWindow = batchDays.length
+        ? `
+        AND created_date >= DATE '${batchDays[0]} 00:00:00'
+        AND created_date < DATE '${addCalendarDays(batchDays[batchDays.length - 1], 1)} 00:00:00'
+      `
+        : "";
+
       let condition = conditionType == "INPROGRESS" ? `
         trxn_status NOT IN ('CAPTURED')
         AND recon_status = 'QUEUE'
         AND camspay_ref_no IN (${placeholdersReport})
+        ${dayWindow}
             ` : `
         trxn_status IN ('CAPTURED')
         AND recon_status = 'QUEUE'
         AND camspay_ref_no IN (${placeholdersReport})
+        ${dayWindow}
               `;
 
       const reportQuery = `
@@ -594,10 +632,12 @@ class CAMS_PAY_TRANSACTION {
       WHERE ${condition}        
     `;
 
+      const recheckStarted = Date.now();
       const { rows: getChangeTrans } = await pgDatabaseForReport.query(
         reportQuery,
         changedRefNos
       );
+      console.log(`[Non Direct] RECHECK finished. Type: ${conditionType}. Time: ${Date.now() - recheckStarted} ms. Rows: ${getChangeTrans.length}`);
 
       if (getChangeTrans.length === 0) {
         console.log("No change transactions in report table.");
@@ -609,6 +649,18 @@ class CAMS_PAY_TRANSACTION {
 
 
       // Step 6: Update correct source transactions
+      const createdDateByRef = new Map(
+        transactions.map((tx: any) => {
+          const day = tx.created_date ? toIstDay(tx.created_date) : "";
+          return [String(tx.camspay_ref_no), day];
+        })
+      );
+      for (const row of comparison.correctSourceData) {
+        const day = createdDateByRef.get(String(row.camspay_ref_no)) ?? "";
+        row.matchDay = /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : null;
+        row.matchNextDay = row.matchDay ? addCalendarDays(row.matchDay, 1) : null;
+      }
+
       await this.updateCorrectTransactions(
         comparison.correctSourceData,
         columnsToSelect
@@ -677,7 +729,7 @@ class CAMS_PAY_TRANSACTION {
       if (!target) {
         mismatches.push({
           [uniqueKey]: key,
-          issue: "Missing in target data",
+          issues: ["Missing in target data"],
           correctData: src,
         });
         continue;
@@ -698,9 +750,15 @@ class CAMS_PAY_TRANSACTION {
       for (const field of compareFields) {
         const srcVal = src[field];
         const tgtVal = target[field];
+        let vpaSkip = false
+        if (field === "settlement_type") {
+          const srcVpa = String(src.upi_payee_vpa ?? "").trim().toLowerCase();
+          const tgtVpa = String(target.upi_payee_vpa ?? "").trim().toLowerCase();
+          vpaSkip = srcVpa.includes("@valid") || tgtVpa.includes("@valid");
+        }
 
         // Special handling for settlement_type
-        if (field === "settlement_type" && tgtVal) {
+        if (field === "settlement_type" && tgtVal && !vpaSkip) {
           if (["Non Direct Credit", "Direct Credit"].includes(tgtVal)) {
             delete src[field];
             delete target[field];
@@ -708,7 +766,7 @@ class CAMS_PAY_TRANSACTION {
           }
         }
         //Only update if settlement type is null
-        else if (field === "settlement_type" && !tgtVal) {
+        else if (field === "settlement_type" && !tgtVal && !vpaSkip) {
           // issues.push(
           //   `${field} mismatch: source=${srcVal}, target=${tgtVal}`
           // );
@@ -767,7 +825,10 @@ class CAMS_PAY_TRANSACTION {
     correctSourceData: any[],
     expectedColumns: string[]
   ) => {
+    const updateStarted = Date.now();
+    let updatedRows = 0;
     for (const record of correctSourceData) {
+      if (!record.matchDay || !record.matchNextDay) continue;
       const setClauses: string[] = [];
       const values: any[] = [];
       let idx = 1;
@@ -802,11 +863,15 @@ class CAMS_PAY_TRANSACTION {
       UPDATE reportschema."reportTransactionsNonDirect"
       SET ${setClauses.join(", ")}
       WHERE camspay_ref_no = $${idx}
+        AND created_date >= DATE '${record.matchDay} 00:00:00'
+        AND created_date < DATE '${record.matchNextDay} 00:00:00'
     `;
 
       await pgDatabaseForReport.query(updateQuery, values);
+      updatedRows++;
 
     }
+    console.log(`[Non Direct] UPDATE finished. Time: ${Date.now() - updateStarted} ms. Rows: ${updatedRows}`);
   };
 
   DynamicDB = async (
@@ -819,23 +884,20 @@ class CAMS_PAY_TRANSACTION {
     conditionType: string
   ) => {
 
-
+    console.log("dynamic called")
     try {
       const rawDataConfig: any = process.env.rawDataConfig || "[]";
       let dbConfigs = JSON.parse(rawDataConfig);
       if (process.env.MODE !== 'DEV')
         dbConfigs = await uploadDynamicDb.runMonthlyFunction(dbConfigs)
 
-      // const dbPromises = dbConfigs.map(async (config: any) => {
-
-      for (const config of dbConfigs) {
-        //check if connection value exists or not
+      const dbPromises = dbConfigs.map(async (config: any) => {
         if (
           schema !== config.schema ||
           table !== config.table ||
           database !== config.database
         ) return;
-        console.log('dynamic started');
+        console.log('started');
 
         // Use centralized helper for consistent connection handling (imported at top)
         const clientConfig = createTempClientConfig(config, 10000);
@@ -844,16 +906,11 @@ class CAMS_PAY_TRANSACTION {
         try {
           await client.connect();
           await client.query(`SET statement_timeout = 300000`); // 5 min for query execution
-          // "reportschema",      //for local testing
-          // "reportTransactionsDirect",
           await this.checkTheInProgressTrans(
             client,
             config.schema,
             config.table,
             config.database,
-            // "reportschema",      //for local testing
-            // "reportTransactionsDirect",
-            // "recon_report",
             expectedColumns,
             transactions,
             columnsToSelect,
@@ -871,7 +928,8 @@ class CAMS_PAY_TRANSACTION {
         } finally {
           await client.end();
         }
-      };
+      });
+      await Promise.all(dbPromises);
     } catch (error) {
       console.log(error);
 

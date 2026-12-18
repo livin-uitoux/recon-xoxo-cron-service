@@ -14,7 +14,7 @@ class AcquirerCheck {
     try {
       let query = this.acquirerQuery();
       const getAtomBank = [];
-      let vendorBank = []
+      let vendorBank = [];
       let result: any;
       const { rows: checkIfAtom } = await client.query(
         `select *  FROM masterschema."vendors" where  "vendorName" = $1`,
@@ -28,7 +28,7 @@ class AcquirerCheck {
         result = await client.query(query, [vendorId, product_name]);
 
 
-        vendorBank.push(...result.rows[0].vendorBank)
+        vendorBank.push(...(result.rows[0]?.vendorBank ?? []));
         let filterDuplicate = [
           ...result.rows.map((task: any, index: any) => task.acquirerid),
         ];
@@ -57,10 +57,20 @@ class AcquirerCheck {
         };
       }
 
+      const vendorIds = Array.from(
+        new Set(
+          result.rows
+            .flatMap((row: any) =>
+              String(row.vendorid ?? row.vendorId ?? "")
+                .split(",")
+                .map((id) => id.trim())
+                .filter(Boolean)
+            )
+        )
+      );
+
       if (
-        result.rows[0].vendorId == "" ||
-        result.rows[0].vendorId == null ||
-        !result.rows[0].vendorId
+        vendorIds.length === 0
       ) {
         const data = {
           message: `Please add Vendor ID .`,
@@ -147,11 +157,57 @@ class AcquirerCheck {
       const categoryId: number[] = [];
       const subCategoryId: number[] = [];
       let checkMissingCount = 0;
+      const getAcqCatAndSubId: any = {};
+
+      // { network: [variant, ...] } in lower case
+      const inactiveAcquirerVariants: Record<string, string[]> = {};
+      const pricingMissingAcquirerVariants: Record<string, string[]> = {};
+
+      const addVariant = (target: Record<string, string[]>, row: any) => {
+        const network = String(row.productName || "").trim().toLowerCase();
+        const variant = String(row.cardVariantName).trim().toLowerCase();
+
+        target[network] ??= [];
+        if (!target[network].includes(variant)) target[network].push(variant);
+      };
+
       for (const row of result.rows) {
         try {
+          // disabled variant: record it, nothing else to validate
+          if (!row.isActive && row.cardVariantId && row.cardVariantName) {
+            addVariant(inactiveAcquirerVariants, row);
+            continue;
+          }
+
+          // enabled variant without pricing: record it, no pricing object
+          if (
+            row.isActive &&
+            !row.fieldValues &&
+            row.cardVariantId &&
+            row.cardVariantName
+          ) {
+            addVariant(pricingMissingAcquirerVariants, row);
+            continue;
+          }
           if (row.fieldValues && row.isActive) {
             const { categoryIds, subCategoryIds }: any =
               await getAcquirerCategorySid([JSON.parse(row.fieldValues)]);
+
+          const backName = row.vendorFlag ? row.atomRefId.split("{}")[1] ?? "" : "" 
+
+          const serviceName =
+                row.cardVariantId && row.cardVariantName
+                  ? row.cardVariantName
+                  : row.productName;
+
+          const pricingKey = `${serviceName}-${backName}`;
+              if(!getAcqCatAndSubId[pricingKey])
+               getAcqCatAndSubId[pricingKey] = {
+                categoryId: [],
+                subCategoryId: []
+              }
+              getAcqCatAndSubId[pricingKey].categoryId.push(...categoryIds)
+              getAcqCatAndSubId[pricingKey].subCategoryId.push(...subCategoryIds)
 
             categoryId.push(...categoryIds);
             subCategoryId.push(...subCategoryIds);
@@ -159,7 +215,8 @@ class AcquirerCheck {
             const key = row.vendorFlag
               ? `${row.acquirerId}-${row.productId}-${row.atomRefId.split("{}")[1]
               }`
-              : `${row.acquirerId}-${row.productId}`;
+              : row.cardVariantId ? `${row.acquirerId}-${row.cardVariantId}` : `${row.acquirerId}-${row.productId}`;
+
             existingKeys.add(key);
             if (row.vendorFlag) getAtomBank.push(row.atomRefId.split("{}")[1]);
           }
@@ -239,16 +296,26 @@ class AcquirerCheck {
           const key = row.vendorFlag
             ? `${row.acquirerId}-${row.productId}-${row.atomRefId.split("{}")[1]
             }`
-            : `${row.acquirerId}-${row.productId}`;
+            : row.cardVariantId ? `${row.acquirerId}-${row.cardVariantId}` : `${row.acquirerId}-${row.productId}`;
 
           if (!existingKeys.has(key)) continue;
 
           let getObject = JSON.parse(row.fieldValues);
-          getObject.productName = row.productName;
-          getObject.serviceName = row.productName;
+          if(row.cardVariantId !== null && row.cardVariantName !== null && row.isActive){
+            getObject.productName = row.cardVariantName;
+            getObject.serviceName = row.cardVariantName;
+            getObject.parentService = row.productName;
+          }else{
+            getObject.productName = row.productName;
+            getObject.serviceName = row.productName;
+            getObject.parentService = null;
+          }
           getObject.atomBankName = row.vendorFlag
             ? row.atomRefId.split("{}")[1].toLocaleLowerCase()
             : "";
+          getObject.cardVariantId = row.cardVariantId || null;
+          getObject.cardVariantName = row.cardVariantName || null;
+
 
           if (existingKeys.has(key)) {
             productId.push(row.productId);
@@ -286,6 +353,8 @@ class AcquirerCheck {
         };
       }
 
+
+
       return {
         status: "success",
         message: "complete",
@@ -296,14 +365,17 @@ class AcquirerCheck {
           status: result.rows[0].status == "Approved",
           reconType: result.rows[0].recontypename == "2",
         },
+        getAcqCatAndSubId,
         acquirerId: result.rows[0].acquirerId,
-        vendorId: result.rows[0].vendorId,
+        vendorId: vendorIds.join(","),
         productId,
         settlementType: result.rows[0].settlementMode,
         templatesId: result.rows[0].templatesId,
         columnName: getTemplateResult.columnName,
         getAtomBank,
-        vendorBank
+        vendorBank,
+        inactiveAcquirerVariants,
+        pricingMissingAcquirerVariants,
       };
     } catch (error: any) {
       console.log(error);
@@ -345,9 +417,10 @@ class AcquirerCheck {
       WHERE "productName" = $2 AND "productType" = 2
     ),
     pricing AS (
-      SELECT app.*, p."productName"
+      SELECT app.*, p."productName", cv."productName" AS "cardVariantName"
       FROM masterschema."acquirerProductPricings" app
       JOIN masterschema."products" p ON p."id" = app."productId"
+      LEFT JOIN masterschema."products" cv ON cv."id" = app."cardVariantId"
       JOIN acquirer a ON app."acquirerId" = a.acquirerId
       JOIN product pr ON app."productParentId" = pr.productId
     ),
@@ -356,6 +429,7 @@ class AcquirerCheck {
       FROM masterschema."templates" t
       JOIN acquirer a ON t."acquirerId" = a.acquirerId
       JOIN product p ON t."productId" = p.productId
+      WHERE t."type" = 'normal'
     ),
     productAcquirer AS (
       SELECT pa.*
@@ -372,6 +446,8 @@ class AcquirerCheck {
       acquirer.acquirerStatus,
       acquirer."vendorFlag",
       productAcquirer."vendorId",  -- ✅ Now it is valid
+      pricing."cardVariantId",
+      pricing."cardVariantName",
       pricing.*,
       COALESCE(templates.status, '') AS status,
       COALESCE(templates.status, '') AS templatesStatus,
@@ -414,9 +490,10 @@ class AcquirerCheck {
       WHERE "id" = $1 
     ),
     pricing AS (
-      SELECT app.*, p."productName"
+      SELECT app.*, p."productName", cv."productName" AS "cardVariantName"
       FROM masterschema."acquirerProductPricings" app
       LEFT JOIN masterschema."products" p ON p."id" = app."productId"
+      LEFT JOIN masterschema."products" cv ON cv."id" = app."cardVariantId"
       JOIN acquirer a ON app."acquirerId" = a.acquirerId
       JOIN product pr ON app."productParentId" = pr.productId
     ),
@@ -425,6 +502,7 @@ class AcquirerCheck {
       FROM masterschema."templates" t
       JOIN acquirer a ON t."acquirerId" = a.acquirerId
       JOIN product p ON t."productId" = p.productId
+      WHERE t."type" = 'normal'
     ),
     productAcquirer AS (
       SELECT pa.*
@@ -441,6 +519,8 @@ class AcquirerCheck {
       acquirer.acquirerStatus,
       acquirer."vendorFlag",
       productAcquirer."vendorId",  -- ✅ Now it is valid
+      pricing."cardVariantId",
+      pricing."cardVariantName",
       vendor."vendorBank",
       pricing.*,
       COALESCE(templates.status, '') AS status,
@@ -459,6 +539,8 @@ class AcquirerCheck {
   checkAcquirerTaskUpdating = (newTask: any[], oldTask: any[]) => {
     try {
       const isEqual = require("lodash.isequal"); // npm install lodash.isequal
+      newTask = newTask.filter((x: any) => !x.variantInactive && !x.pricingMissing);
+      oldTask = oldTask.filter((x: any) => !x.variantInactive && !x.pricingMissing);
 
       let checkIsFalse = true;
 
@@ -500,8 +582,6 @@ class AcquirerCheck {
           }
         });
       }
-
-      if (!checkIsFalse) return { checkIsFalse };
 
       // ✅ Now add entries from oldTask that are not present in newTask
       const mergedData = [...newTask]; // Clone base array

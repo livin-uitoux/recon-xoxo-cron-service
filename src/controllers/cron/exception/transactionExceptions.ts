@@ -380,7 +380,7 @@ class ExceptionHandling {
     camspayRefNos: any
   ) => {
     try {
-    console.log({camspayRefNos,schema,table});
+    // console.log({camspayRefNos,schema,table});
     
       if (camspayRefNos.length === 0) {
         console.log("No reference numbers or transaction statuses provided.");
@@ -526,23 +526,44 @@ class ExceptionHandling {
       );
       // store the id for update the status as failed if any problem case when create task
       getId = getResult.id;
-      const merchantOnboardingDetails: any = {};
-      const getMerchantOn = [];
-      for (const key of Object.keys(getRecord.merchantSettlement)) {
-        if (merchantAndSub.includes(key)) {
-          if (!merchantOnboardingDetails[key]) {
-            const getMerchantOnboarding =
-              getTransactionDetails.merchantOnboardingDetails.filter(
-                (task: any) =>
-                  task.merchantId ==
-                    getRecord.merchantSettlement[key].cp_merchant_id &&
-                  task.subBillerId ==
-                    getRecord.merchantSettlement[key].subbiller_id
-              );
-            getMerchantOn.push(...getMerchantOnboarding);
-            merchantOnboardingDetails[key] = getRecord.merchantSettlement[key];
+      const parentSettlement = getRecord.merchantSettlement || {};
+      const settlementFromTask = record.settlementFromTransactions(
+        recordData.transaction,
+        getRecord.productName,
+        parentSettlement
+      );
+      const merchantOnboardingDetails: any =
+        Object.keys(settlementFromTask).length > 0
+          ? settlementFromTask
+          : {};
+      if (Object.keys(merchantOnboardingDetails).length === 0) {
+        for (const key of Object.keys(parentSettlement)) {
+          if (
+            merchantAndSub.includes(key) ||
+            merchantAndSub.some((ms: string) => key.startsWith(`${ms}-`))
+          ) {
+            merchantOnboardingDetails[key] = parentSettlement[key];
           }
         }
+      }
+      const onboardingList = Array.isArray(
+        getTransactionDetails?.merchantOnboardingDetails
+      )
+        ? getTransactionDetails.merchantOnboardingDetails
+        : [];
+      const getMerchantOn: any[] = [];
+      const seenOnboarding = new Set<string>();
+      for (const entry of Object.values(merchantOnboardingDetails) as any[]) {
+        const matchKey = `${entry?.cp_merchant_id}-${entry?.subbiller_id}`;
+        if (!entry?.cp_merchant_id || seenOnboarding.has(matchKey)) continue;
+        seenOnboarding.add(matchKey);
+        getMerchantOn.push(
+          ...onboardingList.filter(
+            (task: any) =>
+              String(task.merchantId) === String(entry.cp_merchant_id) &&
+              String(task.subBillerId) === String(entry.subbiller_id)
+          )
+        );
       }
       if (getRecord && getResult) {
         const data: any = {};
@@ -680,6 +701,46 @@ class ExceptionHandling {
       throw error;
     }
   };
+
+  // duplicateFileUpload = async (existingTaskId: string, newTaskId: string) => {
+  //   try {
+  //     // Find the existing file entry
+  //     const existingFile = await reconFileUpload.findOne({
+  //       where: { taskId: existingTaskId },
+  //     });
+
+  //     if (!existingFile) {
+  //       console.log(`No file found for taskId: ${existingTaskId}`);
+  //       return;
+  //     }
+
+  //     // Create a new file entry with the new taskId
+  //     // const newFile = await reconFileUpload.create({
+  //     //     ...existingFile.get(), // Copy all existing properties
+  //     //     taskId: newTaskId,     // Assign new taskId
+  //     //     createdAt: new Date(), // Reset timestamps
+  //     //     updatedAt: new Date()
+  //     // });
+
+  //     // console.log(`File duplicated from task ${existingTaskId} to ${newTaskId}`, newFile);
+  //     const fileData = existingFile.get({ plain: true });
+  //     delete fileData.id; // Remove the id so a new one will be generated
+
+  //     // Update the taskId and timestamps for the new record
+  //     fileData.taskId = newTaskId;
+  //     fileData.createdAt = new Date();
+  //     fileData.updatedAt = new Date();
+
+  //     // Insert the new record
+  //     const newFile = await reconFileUpload.create(fileData);
+
+  //     return newFile;
+  //   } catch (error) {
+  //     console.error("Error duplicating file:", error);
+  //     throw error;
+  //   }
+  // };
+  
 
   duplicateFileUpload = async (existingTaskId: string, newTaskId: string) => {
     try {

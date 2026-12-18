@@ -16,8 +16,9 @@ import moment from "moment";
 
 import reportTransaction from "./transactionReport";
 import clientReport from "../../database/pgDatabaseForReport";
+import reconTaskCreateForDMO from '../cron/reconTaskCreateControllerForDMO/index'
 const { Sequelize } = require("sequelize");
-import { groupTransactionsBySettlementDateBeforeTask } from "../../helpers/reconPricingCalculate";
+import { groupTransactionsBySettlementDateBeforeTask, buildMerchantSubVendorTaskKey } from "../../helpers/reconPricingCalculate";
 
 const cronTiming = Number(process.env.CRON_TIMING || 60);
 const getTransactionCutOf: any = JSON.parse(
@@ -27,6 +28,139 @@ const standSettlementTime: any = process.env.STAND_TIME;
 
 class ReconTaskCreateTask {
   constructor() { }
+
+  /**
+   * Non-INR currency with is_foreign still false means Forex Indian-amount
+   * update has not run yet — do not include in task creation.
+   */
+  private needsIndianAmountUpdate = (transaction: any): boolean => {
+    const currency = String(transaction?.currency ?? "")
+      .trim()
+      .toUpperCase();
+    if (!currency || currency === "INR") return false;
+
+    const isForeign =
+      transaction?.is_foreign === true ||
+      transaction?.is_foreign === "true" ||
+      transaction?.is_foreign === 1 ||
+      transaction?.is_foreign === "1";
+    return !isForeign;
+  };
+
+  /**
+   * Detect foreign / international card transactions.
+   * Prefers is_foreign, then non-INR currency, then card_region.
+   */
+  private isForeignTransaction = (transaction: any): boolean => {
+    if (
+      transaction?.is_foreign === true ||
+      transaction?.is_foreign === "true" ||
+      transaction?.is_foreign === 1 ||
+      transaction?.is_foreign === "1"
+    ) {
+      return true;
+    }
+    const currency = String(transaction?.currency ?? "")
+      .trim()
+      .toUpperCase();
+    if (currency && currency !== "INR") return true;
+
+    const region = String(transaction?.card_region ?? "")
+      .trim()
+      .toUpperCase();
+    if (
+      region &&
+      (region.includes("INTERNATIONAL") ||
+        region.includes("FOREIGN") ||
+        region === "I" ||
+        region === "INTL")
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  /**
+   * Acquirer pricing service for card networks:
+   *  - normal  → AMEX
+   *  - foreign → Foreign AMEX
+   */
+  private resolveCardNetworkServiceName = (
+    cardNetwork: any,
+    isForeign: boolean
+  ): string | null => {
+    if (cardNetwork === null || cardNetwork === undefined) return null;
+    const network = String(cardNetwork).trim();
+    if (!network || network.toLowerCase() === "null") return network;
+    if (!isForeign) return network;
+    if (/^Foreign\s+/i.test(network)) return network;
+    return `Foreign ${network}`;
+  };
+
+  private hasAcquirerService = (
+    serviceNames: string[],
+    requiredService: string | null
+  ): boolean => {
+    if (requiredService === null || requiredService === undefined) return false;
+    const required = String(requiredService).trim().toLowerCase();
+    return serviceNames.some(
+      (s) => String(s ?? "").trim().toLowerCase() === required
+    );
+  };
+
+  private async markTransactionsInProgress(
+    transactionIds: string[],
+    createdStart: any,
+    createdEnd: any,
+    productName: string,
+    bankName: string
+  ): Promise<boolean> {
+    if (!transactionIds?.length || !createdStart || !createdEnd) return false;
+
+    const result: any = await updateCamsPayDetails(
+      transactionIds,
+      "IN PROGRESS",
+      createdStart,
+      createdEnd
+    );
+
+    if (result?.error) {
+      await errorLogs.storeError({
+        message: `We could not update the transaction status to IN PROGRESS. Please try again later : ${result.details || result.error}`,
+        productName,
+        bankName,
+      });
+      console.error(
+        "Error updating CamspayDB to IN PROGRESS:",
+        result.details || result.error
+      );
+      return false;
+    }
+
+    return true;
+  }
+
+  private async revertTransactionsToQueue(
+    transactionIds: string[],
+    createdStart: any,
+    createdEnd: any
+  ): Promise<void> {
+    if (!transactionIds?.length || !createdStart || !createdEnd) return;
+
+    const result: any = await updateCamsPayDetails(
+      transactionIds,
+      "QUEUE",
+      createdStart,
+      createdEnd
+    );
+
+    if (result?.error) {
+      console.error(
+        "Failed to revert IN PROGRESS transactions to QUEUE:",
+        result.details || result.error
+      );
+    }
+  }
 
   taskCreateForManuel = async (req: any, res: any) => {
     try {
@@ -38,14 +172,21 @@ class ReconTaskCreateTask {
         subBillerId
       } = req.body;
 
-      const getResult = await this.createTask(
+      const getResult = productName == 'UPI/OFFLINE' ? await reconTaskCreateForDMO.createTask(
         acquirerName,
         productName,
         limit,
         'manuel',
         merchantId,
         subBillerId
-      );
+      ) : await this.createTask(
+        acquirerName,
+        productName,
+        limit,
+        'manuel',
+        merchantId,
+        subBillerId
+      )
 
       if (getResult.success) {
         return res.json({
@@ -178,7 +319,40 @@ class ReconTaskCreateTask {
       let messageError: any = {};
       let createdStart: any;
       let createdEnd: any;
+      let vendorGapSummary = "";
       try {
+        try {
+          const vendorGapAudit =
+            await reportTransaction.auditQueueVendorIdGapsForTaskCreate(
+              productName,
+              acquirerName,
+              getResult.vendorId,
+              type === "cron" ? "cron" : "manuel",
+              type === "manuel" ? merchantId : undefined,
+              type === "manuel" ? subBillerId : undefined,
+              getResult.getAtomBank
+            );
+          vendorGapSummary = vendorGapAudit.summary;
+          for (const gap of vendorGapAudit.gaps) {
+            await errorLogs.storeError({
+              message: gap.message,
+              productName,
+              bankName: acquirerName,
+              merchantCode: gap.merchantId,
+              subBillerCode: gap.subBillerId,
+            });
+          }
+        } catch (vendorGapErr: any) {
+          const vendorAuditMsg =
+            vendorGapErr?.message ?? String(vendorGapErr ?? "Unknown error");
+          console.warn("Vendor ID gap audit failed:", vendorAuditMsg);
+          await errorLogs.storeError({
+            message: `Vendor ID gap check could not be completed during task create: ${vendorAuditMsg}`,
+            productName,
+            bankName: acquirerName,
+          });
+        }
+
         while (index < loopCount) {
           try {
             const getData: any =
@@ -212,6 +386,7 @@ class ReconTaskCreateTask {
             if (getData.createdEnd) createdEnd = getData.createdEnd;
 
             getCampsData = getData.rows;
+            
             getData.rows = [];
           } catch (error: any) {
             await taskLogs.saveTaskLogEnd(
@@ -238,8 +413,11 @@ class ReconTaskCreateTask {
           }
 
           if (!getCampsData || getCampsData.length === 0) {
+            const noMatchMessage = vendorGapSummary
+              ? `No matching data found for the provided ${acquirerName} and ${productName}. Unconfigured vendor ID(s) in queue: ${vendorGapSummary}. Add them in Masters → Products & Acquirer.`
+              : `No matching data found for the provided ${acquirerName} and ${productName}.`;
             const data = {
-              message: `No matching data found for the provided ${acquirerName} and ${productName}.`,
+              message: noMatchMessage,
               productName,
               bankName: acquirerName,
             };
@@ -251,9 +429,9 @@ class ReconTaskCreateTask {
             // };
             messageError = {
               success: false,
-              message:
-                // "No Transaction data found for the provided acquirer and product.",
-                "No transactions were found for the selected acquirer and product.",
+              message: vendorGapSummary
+                ? `No transactions were found for the selected acquirer and product. Unconfigured vendor ID(s): ${vendorGapSummary}. Add in Masters → Products & Acquirer.`
+                : "No transactions were found for the selected acquirer and product.",
             };
 
             if (redisLockForManual && type == "manuel") {
@@ -266,11 +444,10 @@ class ReconTaskCreateTask {
             ? getResult.template.reconType
             : true;
 
-          let getTransactionId = getCampsData.map(
+          const batchTransactionIds = getCampsData.map(
             (row: any) => row.camspay_ref_no
           );
-
-          getTransactionId = [];
+          let inProgressApplied = false;
           let getAtomBankMerSub = {}
           // Fetch merchant pricing details
           let getMerchantResult: any;
@@ -318,7 +495,8 @@ class ReconTaskCreateTask {
                 getResult.templatesId,
                 getResult.categoryId,
                 getResult.subCategoryId,
-                getAtomBankMerSub
+                getAtomBankMerSub,
+                getResult.getAcqCatAndSubId
               );
           } catch (error: any) {
             const data = {
@@ -371,13 +549,19 @@ class ReconTaskCreateTask {
             break;
           }
 
-          // Get AMC code mapping for split settlement validation
+          // Temp txn-level AMC only for FCAP MID 991706 / SID 772806 and 773970 / RBL CC-DC.
+          // All other merchants keep the old full AMC mapping (needed for task append).
           let amcCodeMappingResult: any = { amcCodeMapping: {}, validEntries: getMerchantResult.validEntries };
           try {
             amcCodeMappingResult = await merchantAndSubBiller.getAmcCodeMappingAndValidate(
               merchantCodes,
               subBillerCodes,
-              getMerchantResult.validEntries
+              getMerchantResult.validEntries,
+              {
+                getCampsData,
+                acquirerName,
+                productName,
+              }
             );
             // Update validEntries with AMC code information
             getMerchantResult.validEntries = amcCodeMappingResult.validEntries;
@@ -390,22 +574,22 @@ class ReconTaskCreateTask {
           // console.log("amcCodeMappingResult", amcCodeMappingResult.amcCodeMapping);
           // console.log("amcCodeMappingResult", amcCodeMappingResult.validEntries);
 
-          try {
-            await updateCamsPayDetails(
-              getTransactionId,
-              "IN PROGRESS",
-              createdStart,
-              createdEnd
-            );
-          } catch (error: any) {
-            const data = {
-              // message: `Error While Change Status in CamspayDB to IN PROGRESS : ${error.message}`,
-              message: `We could not update the transaction status to IN PROGRESS. Please try again later : ${error.message}`,
-              productName,
-              bankName: acquirerName,
+          inProgressApplied = await this.markTransactionsInProgress(
+            batchTransactionIds,
+            createdStart,
+            createdEnd,
+            productName,
+            acquirerName
+          );
+          if (!inProgressApplied) {
+            messageError = {
+              success: false,
+              message:
+                "We could not update transaction status to IN PROGRESS. Task creation is aborted to prevent duplicate processing.",
             };
-            await errorLogs.storeError(data);
-            console.error("Error fetching merchant pricing details:", error);
+            if (redisLockForManual && type == "manuel")
+              await redis.deleteKeyFromRedis(redisLockForManual);
+            break;
           }
 
           // Prepare data object
@@ -431,20 +615,20 @@ class ReconTaskCreateTask {
               getMerchantResult.validEntries,
               getResult.getAtomBank,
               getMerchantResult.verifyAtomBankAfterPricing,
-              amcCodeMappingResult.amcCodeMapping || {}
+              amcCodeMappingResult.amcCodeMapping || {},
+              getMerchantResult.inactiveAcquirerVariants,
+              getResult.pricingMissingAcquirerVariants,
             );
             if (!getProcessResult.status) {
               const data = {
                 // message: `Error: there have no transaction data . `,
-                message: `No valid transaction data is available for processing.`,
+                message:
+                  getProcessResult.message ||
+                  `No valid transaction data is available for processing.`,
                 productName,
                 bankName: acquirerName,
               };
               await errorLogs.storeError(data);
-              console.error(
-                "No valid transaction data is available for processing.",
-                getMerchantResult?.message
-              );
               // return {
               //   success: false,
               //   message:
@@ -453,8 +637,16 @@ class ReconTaskCreateTask {
               messageError = {
                 success: false,
                 message:
+                  getProcessResult.message ||
                   "No valid transaction data is available for processing.",
               };
+              if (inProgressApplied) {
+                await this.revertTransactionsToQueue(
+                  batchTransactionIds,
+                  createdStart,
+                  createdEnd
+                );
+              }
               if (redisLockForManual && type == "manuel")
                 await redis.deleteKeyFromRedis(redisLockForManual);
               break;
@@ -474,6 +666,13 @@ class ReconTaskCreateTask {
               message:
                 "We could not process the transactions. please try again later.",
             };
+            if (inProgressApplied) {
+              await this.revertTransactionsToQueue(
+                batchTransactionIds,
+                createdStart,
+                createdEnd
+              );
+            }
             if (redisLockForManual && type == "manuel")
               await redis.deleteKeyFromRedis(redisLockForManual);
             break;
@@ -494,6 +693,19 @@ class ReconTaskCreateTask {
             );
 
 
+            if (checkIfAlreadyExists?.busy) {
+              console.log(
+                `Task creation for ${acquirerName} ${productName} waited. The card with room is already being written.`
+              );
+              messageError = {
+                success: false,
+                message: `The card with room for ${acquirerName} and ${productName} is already being written. This run waited and did not create a new card.`,
+              };
+              if (redisLockForManual && type == "manuel")
+                await redis.deleteKeyFromRedis(redisLockForManual);
+              break;
+            }
+
             if (!checkIfAlreadyExists?.check)
               getRecordDetails = await record.createRecord(
                 reconType,
@@ -509,15 +721,39 @@ class ReconTaskCreateTask {
               };
               getProcessResult.validTransactions =
                 checkIfAlreadyExists.transaction;
-              getProcessResult.uniqueMerchantCount =
-                checkIfAlreadyExists.merchantCount;
-              getProcessResult.totalAmount += checkIfAlreadyExists.totalAmount;
-              data.merchantOnboardingDetails =
-                checkIfAlreadyExists.merchantOnboardingDetails;
-              data.aquirerOnboardingDetails =
-                checkIfAlreadyExists.aquirerOnboardingDetails;
-              getProcessResult.groupedTransactions =
-                checkIfAlreadyExists.groupedTransactions;
+
+              if (checkIfAlreadyExists.pricingChanged) {
+                getProcessResult.uniqueMerchantCount =
+                  checkIfAlreadyExists.merchantCount;
+                getProcessResult.totalAmount +=
+                  checkIfAlreadyExists.totalAmount;
+                data.merchantOnboardingDetails =
+                  checkIfAlreadyExists.merchantOnboardingDetails;
+                data.aquirerOnboardingDetails =
+                  checkIfAlreadyExists.aquirerOnboardingDetails;
+                getProcessResult.groupedTransactions =
+                  checkIfAlreadyExists.groupedTransactions;
+              } else {
+                getProcessResult.uniqueMerchantCount =
+                  checkIfAlreadyExists.merchantCount;
+                getProcessResult.totalAmount +=
+                  checkIfAlreadyExists.totalAmount;
+                data.merchantOnboardingDetails =
+                  checkIfAlreadyExists.merchantOnboardingDetails;
+                data.aquirerOnboardingDetails =
+                  checkIfAlreadyExists.aquirerOnboardingDetails;
+                getProcessResult.groupedTransactions =
+                  checkIfAlreadyExists.groupedTransactions;
+              }
+
+              const actualLength = getProcessResult.validTransactions.length;
+              if (actualLength !== checkIfAlreadyExists.documentLength) {
+                await record.updateDocumentLength(
+                  getRecordDetails.id,
+                  actualLength
+                );
+                getRecordDetails.documentLength = actualLength;
+              }
             }
 
             if (getProcessResult.refundTransaction.length > 0)
@@ -552,6 +788,13 @@ class ReconTaskCreateTask {
               message:
                 "We could not create the task record. please try again later.",
             };
+            if (inProgressApplied) {
+              await this.revertTransactionsToQueue(
+                batchTransactionIds,
+                createdStart,
+                createdEnd
+              );
+            }
             if (redisLockForManual && type == "manuel")
               await redis.deleteKeyFromRedis(redisLockForManual);
             break;
@@ -611,6 +854,13 @@ class ReconTaskCreateTask {
               message:
                 "We could not save transaction details. please try again later.",
             };
+            if (inProgressApplied) {
+              await this.revertTransactionsToQueue(
+                batchTransactionIds,
+                createdStart,
+                createdEnd
+              );
+            }
 
             if (redisLockForManual && type == "manuel")
               await redis.deleteKeyFromRedis(redisLockForManual);
@@ -676,6 +926,13 @@ class ReconTaskCreateTask {
               message:
                 "We encountered an issue while saving data. please try again later.",
             };
+            if (inProgressApplied) {
+              await this.revertTransactionsToQueue(
+                batchTransactionIds,
+                createdStart,
+                createdEnd
+              );
+            }
             if (redisLockForManual && type == "manuel")
               await redis.deleteKeyFromRedis(redisLockForManual);
             break;
@@ -720,12 +977,43 @@ class ReconTaskCreateTask {
           );
 
           try {
-            await updateCamsPayDetails(
+            const moveToReconResult: any = await updateCamsPayDetails(
               validTransactions,
               "MOVE TO RECON",
               createdStart,
               createdEnd
             );
+            if (moveToReconResult?.error) {
+              await taskLogs.saveTaskLogEnd(
+                getTaskLogId || null,
+                getRecordDetails.taskId || null,
+                getRecordDetails.documentLength || null,
+                getProcessResult.validTransactions.length || null,
+                "FAILED",
+                getProcessResult?.uniqueMerchantCount || null,
+                moveToReconResult.details || moveToReconResult.error
+              );
+              await errorLogs.storeError({
+                message: `Error While Change Status in CamspayDB to MOVE TO RECON : ${moveToReconResult.details || moveToReconResult.error}`,
+                productName,
+                bankName: acquirerName,
+              });
+              if (inProgressApplied) {
+                await this.revertTransactionsToQueue(
+                  batchTransactionIds,
+                  createdStart,
+                  createdEnd
+                );
+              }
+              messageError = {
+                success: false,
+                message:
+                  "Failed to move transactions to MOVE TO RECON. Rolled back to QUEUE.",
+              };
+              if (redisLockForManual && type == "manuel")
+                await redis.deleteKeyFromRedis(redisLockForManual);
+              break;
+            }
           } catch (error: any) {
             await taskLogs.saveTaskLogEnd(
               getTaskLogId || null,
@@ -784,12 +1072,12 @@ class ReconTaskCreateTask {
             ""
           );
 
-          // if(checkIfAlreadyExists.check)
           await redis.deleteKeyFromRedis(
             `task-updating-${getRecordDetails.taskId}`
           );
 
           if (!oneOnceSuccess) oneOnceSuccess = true;
+          index++;
         }
         // we need to delete the redis key lock after task complete
         if (redisLockForManual && type == "manuel")
@@ -831,10 +1119,12 @@ class ReconTaskCreateTask {
     getMerchantPricing: any,
     getAtomBank: string[],
     verifyAtomBankAfterPricing: any,
-    amcCodeMapping: any
+    amcCodeMapping: any,
+    merchantActiveVariants:any = [],
+    inactiveAcquirerVariants: Record<string, string[]> = {},
+    pricingMissingAcquirerVariants: Record<string, string[]> = {}
   ) => {
     try {
-
       const productCardCheck: any =
         JSON.parse(process.env.PRODUCT_CARD_NETWORK_CHECK || "") || [];
 
@@ -861,14 +1151,65 @@ class ReconTaskCreateTask {
 
       let amcCodeExceptionHandle: any = {};
 
+      let indianAmountPendingException: any = {};
+      const amcAllowedSetByKey: Record<string, Set<string>> = {};
+      const amcImpsCodeByKey: Record<string, Map<string, string>> = {};
+      Object.keys(amcCodeMapping || {}).forEach((mapKey) => {
+        const codes = amcCodeMapping[mapKey]?.amcCodes || [];
+        amcAllowedSetByKey[mapKey] = new Set(
+          codes
+            .map((entry: any) => {
+              if (!entry) return "";
+              if (typeof entry === "string") return entry.toLowerCase().trim();
+              return String(entry.code || "").toLowerCase().trim();
+            })
+            .filter(Boolean)
+        );
+        const impsCodes = new Map<string, string>();
+        codes.forEach((entry: any) => {
+          if (!entry || typeof entry !== "object" || !entry.code) return;
+          impsCodes.set(
+            String(entry.code).toLowerCase().trim(),
+            String(entry.impsBeneficiaryCode || "").trim()
+          );
+        });
+        amcImpsCodeByKey[mapKey] = impsCodes;
+      });
+
       let checkMerchantPricingFroCard: Record<string, PricingInfo> = {};
+      let cardPricingExceptionHandle: Record<string, any> = {};
+      const addCardPricingException = (
+        key: string,
+        transaction: any,
+        merchantName: string,
+        subName: string,
+        message: string
+      ) => {
+        if (!cardPricingExceptionHandle[key]) {
+          cardPricingExceptionHandle[key] = {
+            merchantId: transaction.cp_merchant_id,
+            subBillerId: transaction.subbiller_id,
+            merchantName,
+            subBillerName: subName,
+            missingService: []
+          };
+        }
+
+        if (
+          !cardPricingExceptionHandle[key].missingService.includes(message)
+        ) {
+          cardPricingExceptionHandle[key].missingService.push(message);
+        }
+      };
 
       // this condition only for an cc (credit card only )
       let checkCard = true;
       let getMissService: string[] = [];
+      const holidayList = await reportTransaction.getHolidaysInRangeMonthData();
       for (const transaction of transactions) {
         checkCard = true;
         let isAtom = true;
+        let isIndianAmountReady = true;
         let subName = "";
         let merchantName = "";
         const getMerProServiceName: string[] = [];
@@ -884,62 +1225,25 @@ class ReconTaskCreateTask {
             valid.subBillerId === transaction.subbiller_id
         );
 
-        if (productCardCheck.includes(productName.toLocaleLowerCase())) {
-          // console.log(transaction.card_network,"transaction.card_network ..");
-
-          const getService: string[] = [];
-          getAcquirerPricingDetails.map((task: any) => {
-            // console.log(task.serviceName,"task.services ..");
-            getService.push(task.serviceName);
-          });
-          if (!getService.includes(transaction.card_network)) {
-            checkCard = false;
-            if (!getMissService.includes(transaction.card_network))
-              getMissService.push(transaction.card_network);
+        // currency ≠ INR + is_foreign false → Forex Indian amount not updated yet
+        if (this.needsIndianAmountUpdate(transaction)) {
+          isIndianAmountReady = false;
+          if (!indianAmountPendingException[key]) {
+            indianAmountPendingException[key] = {
+              merchantId: transaction.cp_merchant_id,
+              subBillerId: transaction.subbiller_id,
+              merchantName: "",
+              subBillerName: "",
+              currencies: [],
+              count: 0,
+            };
           }
-          // here we check the service name have the merchant and sub if not mean we need to ignore that
-          getMerchantPricing.map((task: any) => {
-            if (
-              task.merchantId == transaction.cp_merchant_id &&
-              task.subBillerId == transaction.subbiller_id
-            ) {
-              subName = task.subBillerName;
-              merchantName = task.merchantName;
-              if (
-                transaction.card_network !== null &&
-                transaction.card_network !== undefined
-              )
-                if (!getMerProServiceName.includes(task.service)) {
-                  getMerProServiceName.push(task.service);
-                }
-            }
-          });
-          if (
-            transaction.card_network !== null &&
-            transaction.card_network !== undefined
-          )
-            if (!getMerProServiceName.includes(transaction.card_network)) {
-              checkCard = false;
-              const key = `${transaction.cp_merchant_id}-${transaction.subbiller_id}`;
-              if (!checkMerchantPricingFroCard[key]) {
-                checkMerchantPricingFroCard[key] = {
-                  merchantCode: transaction.cp_merchant_id,
-                  subBillerCode: transaction.subbiller_id,
-                  merchantName,
-                  subBillerName: subName,
-                  missingService: [transaction.card_network],
-                };
-              } else if (
-                !checkMerchantPricingFroCard[key].missingService?.includes(
-                  transaction.card_network
-                )
-              )
-                checkMerchantPricingFroCard[key].missingService?.push(
-                  transaction.card_network
-                );
-            }
+          indianAmountPendingException[key].count += 1;
+          const currency = String(transaction.currency).trim().toUpperCase();
+          if (!indianAmountPendingException[key].currencies.includes(currency)) {
+            indianAmountPendingException[key].currencies.push(currency);
+          }
         }
-
         const {
           settlementTat,
           fundingBank,
@@ -948,17 +1252,546 @@ class ReconTaskCreateTask {
           merchantDbId,
           subBillerDbId,
           allowsWeekendSettlement,
+          isHoliday,
+          weekEndDay,
           acquirerSettlementMode,
           merchantSettlementMode,
           acquirerId,
           beneficiaryCode,
+          enableImpsSettlement,
           cutOffTime,
+          splitFundingByVendorId,
+          vendorFundingProductPreferences,
         } = this.getSettlementAndBank(
           transaction.cp_merchant_id,
           transaction.subbiller_id,
           validEntries
         );
+        // if (productCardCheck.includes(productName.toLocaleLowerCase())) {
+        //   // console.log(transaction.card_network,"transaction.card_network ..");
+        //   const txnVariant = String(
+        //     transaction.card_subtypecategory || ""
+        //   ).trim();
+
+        //   const txnNetwork = String(
+        //     transaction.card_network || ""
+        //   ).trim();
+
+        //   // Get merchant pricing for current MID-SID
+        //   const merchantPricing = getMerchantPricing.filter(
+        //     (task: any) =>
+        //       task.merchantId == transaction.cp_merchant_id &&
+        //       task.subBillerId == transaction.subbiller_id
+        //   );
+
+        //   // Step 2: Detect Acquirer Variant Configuration
+        //   const acquirerVariantEntries = getAcquirerPricingDetails.filter(
+        //     (task: any) =>
+        //       task.parentService &&
+        //       String(task.parentService).trim().toLowerCase() ===
+        //       txnNetwork.toLowerCase()
+        //   );
+
+        //   const acquirerHasAnyVariant =
+        //     acquirerVariantEntries.length > 0;
+
+        //   const acquirerHasTxnVariant =
+        //     acquirerVariantEntries.some(
+        //       (task: any) =>
+        //         String(task.serviceName || "").trim().toLowerCase() ===
+        //         txnVariant.toLowerCase()
+        //     );
+
+        //   // Step 3: Detect Merchant Variant Configuration
+        //   const merchantVariantEntries = merchantPricing.filter(
+        //     (task: any) =>
+        //       task.parentService &&
+        //       String(task.parentService).trim().toLowerCase() ===
+        //       txnNetwork.toLowerCase()
+        //   );
+
+        //   const merchantHasAnyVariant =
+        //     merchantVariantEntries.length > 0;
+
+        //   const merchantHasTxnVariant =
+        //     merchantVariantEntries.some(
+        //       (task: any) =>
+        //         String(task.service || "").trim().toLowerCase() ===
+        //         txnVariant.toLowerCase()
+        //     );
+        //   // Determine which service should be used for pricing
+        //   let effectiveService = txnNetwork;
+
+        //   // Acquirer variant pricing is available
+        //   if (txnVariant && acquirerHasTxnVariant) {
+        //     effectiveService = txnVariant;
+        //   }
+        //   if (
+        //     txnVariant &&
+        //     merchantSettlementMode?.toLowerCase() === "net"
+        //   ) {
+        //     const variantConfiguredOnEitherSide =
+        //       acquirerHasAnyVariant ||
+        //       merchantHasAnyVariant;
+
+        //     if (variantConfiguredOnEitherSide) {
+        //       const exactMatch =
+        //         acquirerHasTxnVariant &&
+        //         merchantHasTxnVariant;
+
+        //       if (!exactMatch) {
+        //         checkCard = false;
+
+        //         const key =
+        //           `${transaction.cp_merchant_id}-${transaction.subbiller_id}`;
+
+        //         if (!checkMerchantPricingFroCard[key]) {
+        //           checkMerchantPricingFroCard[key] = {
+        //             merchantCode: transaction.cp_merchant_id,
+        //             subBillerCode: transaction.subbiller_id,
+        //             merchantName,
+        //             subBillerName: subName,
+        //             missingService: [
+        //               `Variant pricing mismatch for ${txnVariant}`
+        //             ]
+        //           };
+        //         }
+        //       }
+        //     }
+        //   }
+        //   const getService: string[] = [];
+        //   getAcquirerPricingDetails.map((task: any) => {
+        //     // console.log(task.serviceName,"task.services ..");
+        //     getService.push(task.serviceName);
+        //   });
+
+        //   // Foreign txns (is_foreign / non-INR / international card_region)
+        //   // must have acquirer pricing for "Foreign {card_network}" e.g. Foreign AMEX.
+        //   // Normal txns keep checking plain card_network (AMEX). Acquirer-level only.
+        //   const isForeignTxn = this.isForeignTransaction(transaction);
+        //   const requiredService = this.resolveCardNetworkServiceName(
+        //     effectiveService,
+        //     isForeignTxn
+        //   );
+
+        //   if (
+        //     !this.hasAcquirerService(getService, requiredService) ||
+        //     requiredService === null ||
+        //     requiredService === "" ||
+        //     String(requiredService).toLowerCase() === "null"
+        //   ) {
+        //     checkCard = false;
+        //     const missKey =
+        //       requiredService === null ||
+        //       requiredService === undefined ||
+        //       requiredService === "" ||
+        //       String(requiredService).toLowerCase() === "null"
+        //         ? transaction.card_network
+        //         : requiredService;
+        //     if (!getMissService.includes(missKey))
+        //       getMissService.push(missKey);
+        //   }
+        //   // Merchant/sub-biller service check stays for domestic card networks only.
+        //   // Foreign card pricing is validated at acquirer level only (Foreign AMEX, etc.).
+        //   if (!isForeignTxn) {
+        //     getMerchantPricing.map((task: any) => {
+        //       if (
+        //         task.merchantId == transaction.cp_merchant_id &&
+        //         task.subBillerId == transaction.subbiller_id
+        //       ) {
+        //         subName = task.subBillerName;
+        //         merchantName = task.merchantName;
+        //         if (
+        //           transaction.card_network !== null &&
+        //           transaction.card_network !== undefined
+        //         )
+        //           if (!getMerProServiceName.includes(task.service)) {
+        //             getMerProServiceName.push(task.service);
+        //           }
+        //       }
+        //     });
+        //     if (
+        //       transaction.card_network !== null &&
+        //       transaction.card_network !== undefined
+        //     )
+        //       if (!getMerProServiceName.includes(effectiveService)) {
+        //         checkCard = false;
+        //         const key = `${transaction.cp_merchant_id}-${transaction.subbiller_id}`;
+        //         if (!checkMerchantPricingFroCard[key]) {
+        //           checkMerchantPricingFroCard[key] = {
+        //             merchantCode: transaction.cp_merchant_id,
+        //             subBillerCode: transaction.subbiller_id,
+        //             merchantName,
+        //             subBillerName: subName,
+        //             missingService: [transaction.card_network],
+        //           };
+        //         } else if (
+        //           !checkMerchantPricingFroCard[key].missingService?.includes(
+        //             transaction.card_network
+        //           )
+        //         )
+        //           checkMerchantPricingFroCard[key].missingService?.push(
+        //             transaction.card_network
+        //           );
+        //       }
+        //   }
+        // }
+           transaction.parentServiceCardNetwork = null;
+
+        let useVariantPricing = false;
+        let txnVariant = "";
+
+        if (productCardCheck.includes(productName.toLowerCase())) {
+
+          txnVariant = String(
+            transaction.card_subtypecategory || ""
+          ).trim();
+
+          const txnNetwork = String(
+            transaction.card_network || ""
+          ).trim();
+
+          const normalizedNetwork = txnNetwork.toLowerCase();
+          const normalizedVariant = txnVariant.toLowerCase();
+
+          // Get merchant pricing for current MID-SID.
+          const merchantPricing = getMerchantPricing.filter(
+            (task: any) =>
+              task.merchantId == transaction.cp_merchant_id &&
+              task.subBillerId == transaction.subbiller_id
+          );
+
+          if (merchantPricing.length > 0) {
+            merchantName = merchantPricing[0].merchantName || "";
+            subName = merchantPricing[0].subBillerName || "";
+          }
+
+          const settlementMode = String(
+            merchantSettlementMode || ""
+          ).trim().toLowerCase();
+
+          const isNetSettlement = settlementMode === "net";
+          const isForeignTxn = this.isForeignTransaction(transaction);
+
+          // --------------------------------------------------
+          // VALIDATE CARD NETWORK.
+          // --------------------------------------------------
+
+          if (!txnNetwork) {
+
+            checkCard = false;
+
+            addCardPricingException(
+              key,
+              transaction,
+              merchantName,
+              subName,
+              "Transaction card network is NULL or empty"
+            );
+
+          } else {
+
+            // --------------------------------------------------
+            // GET VARIANT CONFIGURATIONS.
+            // --------------------------------------------------
+
+            // priced, active acquirer variants only
+            const acquirerVariantEntries = getAcquirerPricingDetails.filter(
+              (task: any) =>
+                String(task.parentService || "").trim().toLowerCase() === normalizedNetwork
+            );
+            const inactiveList = inactiveAcquirerVariants[normalizedNetwork] || [];
+            const missingList = pricingMissingAcquirerVariants[normalizedNetwork] || [];
+
+            const merchantVariantEntries = merchantPricing.filter(
+              (task: any) =>
+                String(task.parentService || "").trim().toLowerCase() === normalizedNetwork
+            );
+
+            // enabled variants, with or without pricing
+            const acquirerHasAnyVariant =
+              acquirerVariantEntries.length > 0 || missingList.length > 0;
+            const merchantHasAnyVariant = merchantVariantEntries.length > 0;
+
+            const acquirerHasTxnVariant =
+              !!txnVariant &&
+              acquirerVariantEntries.some(
+                (task: any) =>
+                  String(task.serviceName || "").trim().toLowerCase() === normalizedVariant
+              );
+
+            const acquirerTxnVariantPricingMissing =
+              !!txnVariant && !acquirerHasTxnVariant && missingList.includes(normalizedVariant);
+
+            const acquirerTxnVariantInactive =
+              !!txnVariant &&
+              !acquirerHasTxnVariant &&
+              !acquirerTxnVariantPricingMissing &&
+              inactiveList.includes(normalizedVariant);
+
+            // Merchant variant enabled AND valid (passed validation).
+            const merchantHasTxnVariant = txnVariant
+              ? merchantVariantEntries.some(
+                  (task: any) =>
+                    String(task.service || "").trim().toLowerCase() === normalizedVariant
+                )
+              : false;
+
+            // Merchant variant enabled (valid or not).
+            const merchantVariantActive = txnVariant
+              ? merchantActiveVariants.some((v: any) =>
+                  v.merchantId == transaction.cp_merchant_id &&
+                  v.subBillerId == transaction.subbiller_id &&
+                  String(v.parentService || "").trim().toLowerCase() === normalizedNetwork &&
+                  String(v.service || "").trim().toLowerCase() === normalizedVariant)
+              : false;
+
+            // Any merchant variant enabled under this network (valid or not).
+            const merchantAnyVariantActive = merchantActiveVariants.some((v: any) =>
+              v.merchantId == transaction.cp_merchant_id &&
+              v.subBillerId == transaction.subbiller_id &&
+              String(v.parentService || "").trim().toLowerCase() === normalizedNetwork);
+
+            // Human readable state of the merchant variant for messages.
+            const merchantVariantState = !txnVariant
+              ? ""
+              : merchantHasTxnVariant
+                ? "configured"
+                : merchantVariantActive
+                  ? `enabled but its pricing is missing or invalid (see the "Missing fields" error for this merchant)`
+                  : "not enabled";
+
+            console.log("CARD VARIANT VALIDATION:", {
+              transactionRef: transaction.camspay_ref_no,
+              cardNetwork: txnNetwork,
+              transactionVariant: txnVariant,
+              settlementMode: merchantSettlementMode,
+              acquirerHasAnyVariant,
+              acquirerHasTxnVariant,
+              acquirerTxnVariantPricingMissing,
+              acquirerTxnVariantInactive,
+              merchantHasAnyVariant,
+              merchantHasTxnVariant,
+              merchantVariantActive,
+              merchantAnyVariantActive,
+            });
+
+            // --------------------------------------------------
+            // PRICING DECISION.
+            // --------------------------------------------------
+
+            let effectiveService = txnNetwork;
+
+            useVariantPricing = false;
+
+            // CASE 1: TRANSACTION HAS NO VARIANT.
+            if (!txnVariant) {
+
+              if (acquirerHasAnyVariant) {
+
+                checkCard = false;
+
+                addCardPricingException(
+                  key,
+                  transaction,
+                  merchantName,
+                  subName,
+                  `Transaction card variant is missing for ${txnNetwork}, but the acquirer has variants configured under it`
+                );
+
+              } else if (isNetSettlement && merchantAnyVariantActive) {
+
+                checkCard = false;
+
+                addCardPricingException(
+                  key,
+                  transaction,
+                  merchantName,
+                  subName,
+                  `Transaction card variant is missing for ${txnNetwork}, but the merchant has variants enabled under it (Net settlement)`
+                );
+
+              } else {
+
+                effectiveService = txnNetwork;
+              }
+            }
+
+            // CASE 2: TRANSACTION HAS A VARIANT.
+            else {
+
+              // 2a. Acquirer variant exists but is disabled.
+              if (acquirerTxnVariantInactive) {
+
+                if (isNetSettlement && merchantVariantActive) {
+                  checkCard = false;
+                  addCardPricingException(
+                    key,
+                    transaction,
+                    merchantName,
+                    subName,
+                    `Acquirer variant ${txnVariant} is inactive under ${txnNetwork}, but the merchant variant is ${merchantVariantState} (Net settlement)`
+                  );
+                } else {
+                  // Both sides disabled (or Gross): use default network pricing.
+                  effectiveService = txnNetwork;
+                  useVariantPricing = false;
+                }
+              }
+
+              // 2b. Acquirer has no enabled variants under this network.
+              else if (!acquirerHasAnyVariant) {
+
+                effectiveService = txnNetwork;
+
+                if (isNetSettlement && merchantVariantActive) {
+
+                  checkCard = false;
+
+                  addCardPricingException(
+                    key,
+                    transaction,
+                    merchantName,
+                    subName,
+                    `Acquirer variant ${txnVariant} is not configured under ${txnNetwork}, but the merchant variant is ${merchantVariantState} (Net settlement)`
+                  );
+                }
+              }
+
+              // 2c. Acquirer has enabled variants.
+              else {
+
+                // Gross merchant without the variant: default pricing, whatever the acquirer mode
+                const useDefaultForGross = !isNetSettlement && !merchantVariantActive;
+
+                if (useDefaultForGross) {
+                  effectiveService = txnNetwork;
+                  useVariantPricing = false;
+                } else if (!acquirerHasTxnVariant) {
+                  if (acquirerTxnVariantPricingMissing) {
+                    checkCard = false;
+                    addCardPricingException(
+                      key, transaction, merchantName, subName,
+                      `Acquirer variant ${txnVariant} is enabled under ${txnNetwork} but its pricing is not configured. Merchant variant is ${merchantVariantState}`
+                    );
+                  } else if (isNetSettlement && merchantVariantActive) {
+                    checkCard = false;
+                    addCardPricingException(
+                      key, transaction, merchantName, subName,
+                      `Acquirer variant ${txnVariant} is not configured under ${txnNetwork}, but the merchant variant is ${merchantVariantState} (Net settlement)`
+                    );
+                  } else {
+                    effectiveService = txnNetwork;
+                    useVariantPricing = false;
+                  }
+                } else {
+                  effectiveService = txnVariant;
+                  useVariantPricing = true;
+
+                  if (isNetSettlement && !merchantHasTxnVariant) {
+                    checkCard = false;
+                    addCardPricingException(
+                      key, transaction, merchantName, subName,
+                      merchantVariantActive
+                        ? `Merchant variant ${txnVariant} under ${txnNetwork} is ${merchantVariantState} (Net settlement)`
+                        : `Merchant variant ${txnVariant} is not enabled under ${txnNetwork}, but the acquirer variant is configured (Net settlement)`
+                    );
+                  }
+                }
+              }
+            }
+
+
+            // --------------------------------------------------
+            // ACQUIRER SERVICE VALIDATION.
+            // --------------------------------------------------
+
+            const shouldValidateAcquirerService = checkCard;
+
+            if (shouldValidateAcquirerService) {
+
+              const requiredService =
+                this.resolveCardNetworkServiceName(
+                  effectiveService,
+                  isForeignTxn
+                );
+
+              const acquirerServices =
+                getAcquirerPricingDetails.map(
+                  (task: any) => task.serviceName
+                );
+
+              if (
+                !requiredService ||
+                String(requiredService).trim().toLowerCase() === "null" ||
+                !this.hasAcquirerService(
+                  acquirerServices,
+                  requiredService
+                )
+              ) {
+
+                checkCard = false;
+
+                addCardPricingException(
+                  key,
+                  transaction,
+                  merchantName,
+                  subName,
+                  `Missing acquirer pricing service: ${requiredService || effectiveService}`
+                );
+              }
+            }
+
+            // --------------------------------------------------
+            // MERCHANT SERVICE VALIDATION.
+            // --------------------------------------------------
+
+            if (!isForeignTxn) {
+
+              // Default pricing requires merchant network service.
+              // Variant pricing does not require merchant variant
+              // for Gross settlement.
+
+              if (!useVariantPricing) {
+
+                const merchantServices = merchantPricing.map(
+                  (task: any) => task.service
+                );
+
+                const merchantHasRequiredService =
+                  merchantServices.some(
+                    (service: any) =>
+                      String(service || "").trim().toLowerCase() ===
+                      effectiveService.toLowerCase()
+                  );
+
+                if (isNetSettlement && !merchantHasRequiredService) {
+
+                  checkCard = false;
+
+                  addCardPricingException(
+                    key,
+                    transaction,
+                    merchantName,
+                    subName,
+                    `Merchant default card-network pricing missing for ${effectiveService}`
+                  );
+                }
+              }
+            }
+          }
+        }
+
+
+
+        
         getAcquirerId = acquirerId;
+        if (indianAmountPendingException[key]) {
+          indianAmountPendingException[key].merchantName =
+            merchantLegalName || merchantName || "";
+          indianAmountPendingException[key].subBillerName =
+            subBillerName || subName || "";
+        }
         //  console.log({"getAtomBank.length":getAtomBank.length});
 
         // check bank name if not exists in acquirer list we need to throw exception
@@ -978,22 +1811,24 @@ class ReconTaskCreateTask {
             if (!check) {
               if (!atomBankExceptionHandle[key]) {
                 isAtom = false;
-                atomBankExceptionHandle[key] = {
-                  merchantId: transaction.cp_merchant_id,
-                  subBillerId: transaction.subbiller_id,
-                  merchantName: merchantLegalName,
-                  subBillerName,
-                  acquirerName,
-                  bankName: [transaction.bank_name], // keep original case
-                };
+                if (!checkAtomBankCategory)
+                  atomBankExceptionHandle[key] = {
+                    merchantId: transaction.cp_merchant_id,
+                    subBillerId: transaction.subbiller_id,
+                    merchantName: merchantLegalName,
+                    subBillerName,
+                    acquirerName,
+                    bankName: [transaction.bank_name], // keep original case
+                  };
               } else if (
                 !atomBankExceptionHandle[key].bankName.some(
                   (b: any) => b && b.toLowerCase() === bankNameLower
                 )
               ) {
-                atomBankExceptionHandle[key].bankName.push(
-                  transaction.bank_name
-                )
+                if (!checkAtomBankCategory)
+                  atomBankExceptionHandle[key].bankName.push(
+                    transaction.bank_name
+                  )
               }
               isAtom = false;
             }
@@ -1007,68 +1842,28 @@ class ReconTaskCreateTask {
         if (
           amcCodeMapping &&
           amcCodeMapping[key] &&
-          amcCodeMapping[key].hasSplitSettlement
+          amcCodeMapping[key].hasSplitSettlement &&
+          !(amcCodeMapping[key].skipAmcCheck && !String(transaction.amc_code || "").trim())
         ) {
           const transactionAmcCode = transaction.amc_code || "";
-          const amcCodes = amcCodeMapping[key].amcCodes || [];
+          const transactionSchemeCode = transaction.scheme_code || "";
+          const schemeAmount = transaction.scheme_amount || "";
+          const allowedAmcSet = amcAllowedSetByKey[key] || new Set<string>();
 
-          const amcCodeValues = amcCodes
-            .map((entry: any) => {
-              if (!entry) return "";
-              if (typeof entry === "string") return entry;
-              return entry.code || "";
-            })
-            .filter((code: string) => code && code.trim() !== "");
+          if (transactionAmcCode && transactionAmcCode.trim() !== "") {
+            const transactionAmcCodeList = transactionAmcCode
+              .split("-")
+              .map((code: any) => code.toLowerCase().trim());
+            const schemeAmountList = schemeAmount.split("-")
+              .map((code: any) => parseFloat(code));
+            const schemeList = transactionSchemeCode.split("-")
+              .map((code: any) => code.toLowerCase().trim());
+            const hasValidAmcCode = transactionAmcCodeList.every((code: any) =>
+              allowedAmcSet.has(code)
+            );
 
-          if (amcCodeValues.length > 0) {
-            if (transactionAmcCode && transactionAmcCode.trim() !== "") {
-              // ---- NEW: Multi-AMC logic supporting ALL-match ----
-              const allowedAmc = amcCodeValues.map((a: any) =>
-                a.toLowerCase().trim()
-              );
 
-              const transactionAmcCodeList = transactionAmcCode
-                .split("-")
-                .map((code: any) => code.toLowerCase().trim());
-
-              // All transaction AMC codes must exist in allowed list
-              const hasValidAmcCode = transactionAmcCodeList.every((code: any) =>
-                allowedAmc.includes(code)
-              );
-              // ----------------------------------------------------
-
-              if (!hasValidAmcCode) {
-                isAmcValid = false;
-
-                if (!amcCodeExceptionHandle[key]) {
-                  amcCodeExceptionHandle[key] = {
-                    merchantId: transaction.cp_merchant_id,
-                    subBillerId: transaction.subbiller_id,
-                    merchantName: merchantLegalName,
-                    subBillerName,
-                    acquirerName,
-                    invalidAmcCodes: {},
-                    missingCount: 0,
-                  };
-                }
-
-                // Track invalid AMC code frequency
-                if (
-                  !amcCodeExceptionHandle[key].invalidAmcCodes[
-                  transactionAmcCode
-                  ]
-                ) {
-                  amcCodeExceptionHandle[key].invalidAmcCodes[
-                    transactionAmcCode
-                  ] = 0;
-                }
-
-                amcCodeExceptionHandle[key].invalidAmcCodes[
-                  transactionAmcCode
-                ] += 1;
-              }
-            } else {
-              // Transaction missing AMC code but required
+            if (!hasValidAmcCode) {
               isAmcValid = false;
 
               if (!amcCodeExceptionHandle[key]) {
@@ -1080,15 +1875,117 @@ class ReconTaskCreateTask {
                   acquirerName,
                   invalidAmcCodes: {},
                   missingCount: 0,
+                  invalidSchemeAmount: {}
                 };
               }
 
-              if (amcCodeExceptionHandle[key].missingCount === undefined) {
-                amcCodeExceptionHandle[key].missingCount = 0;
+              // Track invalid AMC code frequency
+              if (
+                !amcCodeExceptionHandle[key].invalidAmcCodes[
+                transactionAmcCode
+                ]
+              ) {
+                amcCodeExceptionHandle[key].invalidAmcCodes[
+                  transactionAmcCode
+                ] = 0;
               }
 
-              amcCodeExceptionHandle[key].missingCount += 1;
+              amcCodeExceptionHandle[key].invalidAmcCodes[
+                transactionAmcCode
+              ] += 1;
             }
+            if (transactionAmcCodeList.length > 0) {
+              for (let index = 0; index < transactionAmcCodeList.length; index++) {
+                const element = transactionAmcCodeList[index];
+                schemeAmountList[index] = this.checkAmcAmount(index, transactionAmcCodeList, schemeAmountList, schemeList, transaction.amount);
+
+                if (enableImpsSettlement === true && allowedAmcSet.has(element)) {
+                  const impsCode = amcImpsCodeByKey[key]?.get(element) || "";
+                  if (!impsCode) {
+                    isAmcValid = false;
+                    if (!amcCodeExceptionHandle[key]) {
+                      amcCodeExceptionHandle[key] = {
+                        merchantId: transaction.cp_merchant_id,
+                        subBillerId: transaction.subbiller_id,
+                        merchantName: merchantLegalName,
+                        subBillerName,
+                        acquirerName,
+                        invalidAmcCodes: {},
+                        missingCount: 0,
+                        invalidSchemeAmount: {},
+                        missingImpsCode: {},
+                      };
+                    }
+                    if (!amcCodeExceptionHandle[key].missingImpsCode) {
+                      amcCodeExceptionHandle[key].missingImpsCode = {};
+                    }
+                    if (!amcCodeExceptionHandle[key].missingImpsCode[element]) {
+                      amcCodeExceptionHandle[key].missingImpsCode[element] = 0;
+                    }
+                    amcCodeExceptionHandle[key].missingImpsCode[element] += 1;
+                  }
+                }
+
+                if (schemeAmountList[index] == 0 || isNaN(schemeAmountList[index])) {
+                  isAmcValid = false
+                  if (!amcCodeExceptionHandle[key]) {
+                    amcCodeExceptionHandle[key] = {
+                      merchantId: transaction.cp_merchant_id,
+                      subBillerId: transaction.subbiller_id,
+                      merchantName: merchantLegalName,
+                      subBillerName,
+                      acquirerName,
+                      invalidAmcCodes: {},
+                      missingCount: 0,
+                      invalidSchemeAmount: {}
+                    };
+                  }
+                  if (!amcCodeExceptionHandle[key].invalidSchemeAmount) {
+                    amcCodeExceptionHandle[key].invalidSchemeAmount = {};
+                  }
+                  if (
+                    !amcCodeExceptionHandle[key].invalidSchemeAmount[
+                    transactionAmcCodeList[index]
+                    ]
+                  ) {
+                    amcCodeExceptionHandle[key].invalidSchemeAmount[
+                      transactionAmcCodeList[index]
+                    ] = 0;
+                  }
+
+                  amcCodeExceptionHandle[key].invalidSchemeAmount[
+                    transactionAmcCodeList[index]
+                  ] += 1;
+                }
+
+                // console.log({afterCheckAmc:amcAmountList[index],isAmcValid,transactionAmcCodeList:transactionAmcCodeList});
+              }
+
+              transaction.scheme_amount = schemeAmountList.join('-')
+
+            }
+          } else {
+            // Transaction missing AMC code but required
+            isAmcValid = false;
+
+            if (!amcCodeExceptionHandle[key]) {
+              amcCodeExceptionHandle[key] = {
+                merchantId: transaction.cp_merchant_id,
+                subBillerId: transaction.subbiller_id,
+                merchantName: merchantLegalName,
+                subBillerName,
+                acquirerName,
+                invalidAmcCodes: {},
+                missingCount: 0,
+                invalidSchemeAmount: {}
+              };
+            }
+
+            if (amcCodeExceptionHandle[key].missingCount === undefined) {
+              amcCodeExceptionHandle[key].missingCount = 0;
+            }
+
+            amcCodeExceptionHandle[key].missingCount += 1;
           }
         }
 
@@ -1102,12 +1999,19 @@ class ReconTaskCreateTask {
           checkCard &&
           !checkAtomBankCategory &&
           isAtom &&
-          isAmcValid
+          isAmcValid &&
+          isIndianAmountReady
         ) {
+          if (useVariantPricing) {
+            transaction.parentServiceCardNetwork = transaction.card_network;
+            transaction.card_network = txnVariant;
+          }
 
+          transaction.splitFundingByVendorId = splitFundingByVendorId;
+          transaction.vendorFundingProductPreferences =
+            vendorFundingProductPreferences;
 
-
-          const key = `${transaction.cp_merchant_id}-${transaction.subbiller_id}`;
+          const key = buildMerchantSubVendorTaskKey(transaction, productName);
           if (!groupedTransactions[key]) {
             (transaction.subBillerName = subBillerName),
               (transaction.merchantLegalName = merchantLegalName);
@@ -1118,9 +2022,14 @@ class ReconTaskCreateTask {
             transaction.beneficiaryCode = beneficiaryCode;
             transaction.cutOffTime = cutOffTime;
             transaction.allowsWeekendSettlement = allowsWeekendSettlement;
+            transaction.isHoliday = isHoliday;
+            transaction.weekEndDay = weekEndDay;
 
             transaction.acquirerSettlementMode = acquirerSettlementMode;
             transaction.merchantSettlementMode = merchantSettlementMode;
+            transaction.splitFundingByVendorId = splitFundingByVendorId;
+            transaction.vendorFundingProductPreferences =
+              vendorFundingProductPreferences;
 
             groupedTransactions[key] = transaction;
           }
@@ -1145,8 +2054,13 @@ class ReconTaskCreateTask {
             transaction.beneficiaryCode = beneficiaryCode;
             transaction.cutOffTime = cutOffTime;
             transaction.allowsWeekendSettlement = allowsWeekendSettlement;
+            transaction.isHoliday = isHoliday;
+            transaction.weekEndDay = weekEndDay;
             transaction.acquirerSettlementMode = acquirerSettlementMode;
             transaction.merchantSettlementMode = merchantSettlementMode;
+            transaction.splitFundingByVendorId = splitFundingByVendorId;
+            transaction.vendorFundingProductPreferences =
+              vendorFundingProductPreferences;
 
             groupedTransactions[key] = transaction;
           }
@@ -1159,9 +2073,14 @@ class ReconTaskCreateTask {
             // getTransactionCutOf,
             standSettlementTime,
             allowsWeekendSettlement,
+            isHoliday,
+            weekEndDay,
             settlementTat,
             subBillerName,
-            merchantLegalName
+            merchantLegalName,
+            holidayList,
+            reportTransaction,
+            productName,
           );
           settlementGroup = getResult.groupedTransactions;
           transaction.finalSettlementDate = getResult.finalSettlementDate;
@@ -1186,13 +2105,21 @@ class ReconTaskCreateTask {
           transaction.refund_status?.toLocaleLowerCase() ==
           "SUCCESSS".toLocaleLowerCase() &&
           checkCard &&
-          isAtom
+          isAtom &&
+          isIndianAmountReady
         ) {
+          if (useVariantPricing) {
+            transaction.parentServiceCardNetwork = transaction.card_network;
+            transaction.card_network = txnVariant;
+          }
           (transaction.subBillerName = subBillerName),
             (transaction.merchantLegalName = merchantLegalName);
           transaction.merchantDbId = merchantDbId;
           transaction.subBillerDbId = subBillerDbId;
           transaction.settlementTat = settlementTat;
+          transaction.splitFundingByVendorId = splitFundingByVendorId;
+          transaction.vendorFundingProductPreferences =
+            vendorFundingProductPreferences;
           refundTransaction.push(transaction);
         } else {
           unValidTransactions.push(transaction.camspay_ref_no);
@@ -1231,7 +2158,7 @@ class ReconTaskCreateTask {
           // Format error message with transaction counts
           const invalidAmcCodes = element.invalidAmcCodes || {};
           const missingCount = element.missingCount || 0;
-
+          const invalidAmcAmount = element.invalidSchemeAmount || {};
           // Build message for invalid AMC codes (transaction has AMC code but not matched with master data)
           const invalidCodeMessages: string[] = [];
           for (const [amcCode, count] of Object.entries(invalidAmcCodes)) {
@@ -1242,6 +2169,28 @@ class ReconTaskCreateTask {
           // Store error for invalid AMC codes (transaction has AMC code but doesn't exist in master data)
           if (invalidCodeMessages.length > 0) {
             const invalidMessage = `Missing AMC Code: ${invalidCodeMessages.join(", ")}`;
+            const errorMessage: any = {
+              message: invalidMessage,
+              bankName: acquirerName || "N/A",
+              productName: productName || "N/A",
+              merchantName: element.merchantName || "N/A",
+              merchantCode: element.merchantId || "N/A",
+              subBillerName: element.subBillerName || "N/A",
+              subBillerCode: element.subBillerId || "N/A",
+            };
+            await errorLogs.storeError(errorMessage);
+          }
+
+          // Build message for invalid AMC codes (transaction has AMC code but not matched with master data)
+          const invalidAmcAmountMessages: string[] = [];
+          for (const [amcCode, count] of Object.entries(invalidAmcAmount)) {
+            const transactionCount = typeof count === 'number' ? count : 0;
+            invalidAmcAmountMessages.push(`${amcCode} (${transactionCount})`);
+          }
+
+          // Store error for invalid AMC codes (transaction has AMC code but doesn't exist in master data)
+          if (invalidAmcAmountMessages.length > 0) {
+            const invalidMessage = `Invalid AMC Amount: ${invalidAmcAmountMessages.join(", ")}`;
             const errorMessage: any = {
               message: invalidMessage,
               bankName: acquirerName || "N/A",
@@ -1268,6 +2217,25 @@ class ReconTaskCreateTask {
             };
             await errorLogs.storeError(errorMessage);
           }
+
+          const missingImpsCodes = element.missingImpsCode || {};
+          const missingImpsMessages: string[] = [];
+          for (const [amcCode, count] of Object.entries(missingImpsCodes)) {
+            const transactionCount = typeof count === "number" ? count : 0;
+            missingImpsMessages.push(`${amcCode} (${transactionCount})`);
+          }
+          if (missingImpsMessages.length > 0) {
+            const errorMessage: any = {
+              message: `IMPS Beneficiary Code not exists: ${missingImpsMessages.join(", ")}`,
+              bankName: acquirerName || "N/A",
+              productName: productName || "N/A",
+              merchantName: element.merchantName || "N/A",
+              merchantCode: element.merchantId || "N/A",
+              subBillerName: element.subBillerName || "N/A",
+              subBillerCode: element.subBillerId || "N/A",
+            };
+            await errorLogs.storeError(errorMessage);
+          }
         }
       }
 
@@ -1284,7 +2252,6 @@ class ReconTaskCreateTask {
         });
         const data = {
           message: `Need to add this service field in Acquirer Pricing Details : ${collectService}`,
-          // message: `This ${collectService} field is part of the acquirer’s service pricing — it needs to be included to make sure we calculate fees correctly.`,
           productName,
           bankName: acquirerName,
         };
@@ -1297,6 +2264,23 @@ class ReconTaskCreateTask {
             bankName: acquirerName,
           };
           await errorLogs.storeError(data);
+        }
+      }
+
+      // currency ≠ INR and is_foreign = false → exclude those txns (keep INR / already-forex'd ones)
+      if (Object.keys(indianAmountPendingException).length > 0) {
+        for (const midSidKey of Object.keys(indianAmountPendingException)) {
+          const element = indianAmountPendingException[midSidKey];
+          const currencies = (element.currencies || []).join(", ");
+          await errorLogs.storeError({
+            message: `Merchant/sub-biller has ${element.count} transaction(s) with currency ${currencies} and is_foreign=false. Update Indian amount via Forex upload before task creation.`,
+            productName: productName || "N/A",
+            bankName: acquirerName || "N/A",
+            merchantName: element.merchantName || "N/A",
+            merchantCode: element.merchantId || "N/A",
+            subBillerName: element.subBillerName || "N/A",
+            subBillerCode: element.subBillerId || "N/A",
+          });
         }
       }
       // commend of the code for the service field in merchant and subBiller Pricing Details for temp 
@@ -1324,7 +2308,26 @@ class ReconTaskCreateTask {
       //   }
       // }
 
-      console.log(validTransactions.length, "validTransactions.length ...");
+      for (const key in cardPricingExceptionHandle) {
+
+        const element = cardPricingExceptionHandle[key];
+
+        if (!element || !element.missingService?.length) continue;
+
+        await errorLogs.storeError({
+          message: `Card pricing configuration error: ${element.missingService.join(", ")}`,
+
+          bankName: acquirerName || "N/A",
+          productName: productName || "N/A",
+
+          merchantName: element.merchantName || "N/A",
+          merchantCode: element.merchantId || "N/A",
+
+          subBillerName: element.subBillerName || "N/A",
+          subBillerCode: element.subBillerId || "N/A",
+        });
+      }
+
       if (validTransactions.length == 0)
         return { status: false, message: "error .." };
 
@@ -1356,24 +2359,29 @@ class ReconTaskCreateTask {
             continue; // Skip to next key if undefined
           }
 
-          const amcMapping = amcCodeMapping && amcCodeMapping[key];
-          const hasSplitSettlement =
-            amcMapping && amcMapping.hasSplitSettlement === true;
-
           for (const date in settlementReport) {
             if (settlementReport.hasOwnProperty(date)) {
+              // amcCodeMapping is MID-SID; group key now includes product/vendor
+              const row = settlementReport[date];
+              const amcKey = `${row.merchantId}-${row.subBillerId}`;
+              const amcMapping = amcCodeMapping && amcCodeMapping[amcKey];
+              const hasSplitSettlement =
+                amcMapping && amcMapping.hasSplitSettlement === true;
+
               const getDate = await reportTransaction.getNextWorkingDate(
                 getDateList,
-                settlementReport[date].settlementDate.split(" ")[0],
-                settlementReport[date].allowsWeekendSettlement
+                row.settlementDate.split(" ")[0],
+                row.allowsWeekendSettlement,
+                row.isHoliday,
+                row.weekEndDay
               );
 
-              settlementReport[date].settlementDate = `${getDate} ${settlementReport[date].settlementDate.split(" ")[1]
+              row.settlementDate = `${getDate} ${row.settlementDate.split(" ")[1]
                 }`;
-              settlementReport[date].acquirerId = getAcquirerId;
-              settlementReport[date].acquirerName = acquirerName;
+              row.acquirerId = getAcquirerId;
+              row.acquirerName = acquirerName;
 
-              settlementReport[date].hasSplitSettlement = !!hasSplitSettlement;
+              row.hasSplitSettlement = !!hasSplitSettlement;
 
               // console.log(`  Date: ${date}, Data....:`, settlementReport[date]);
               getAllData.push(settlementReport[date]);
@@ -1389,11 +2397,11 @@ class ReconTaskCreateTask {
           productName,
           "Not yet started"
         );
+        await clientReport.query("COMMIT");
       } catch (error) {
         await clientReport.query("ROLLBACK");
+        throw error;
       }
-
-      await clientReport.query("COMMIT");
       return {
         status: true,
         validTransactions,
@@ -1411,6 +2419,10 @@ class ReconTaskCreateTask {
         message: `Error While Process Transaction : ${error.message}`,
       };
       await errorLogs.storeError(data);
+      return {
+        status: false,
+        message: "Failed while processing transaction data.",
+      };
     }
   };
 
@@ -1433,6 +2445,8 @@ class ReconTaskCreateTask {
       settlementTat: entry.settlementTat,
       fundingBank: entry.fundingBank,
       allowsWeekendSettlement: entry.allowsWeekendSettlement,
+      isHoliday: entry.isHoliday,
+      weekEndDay: entry.weekEndDay,
       merchantDbId: entry.merchantDBId,
       subBillerDbId: entry.subBillerDBId,
       subBillerName: entry.subBillerName,
@@ -1441,9 +2455,35 @@ class ReconTaskCreateTask {
       merchantSettlementMode: entry.merchantSettlementMode,
       acquirerId: entry.acquirerId,
       beneficiaryCode: entry.beneficiaryCode,
+      enableImpsSettlement: entry.enableImpsSettlement === true,
       cutOffTime: entry.cutOffTime,
+      splitFundingByVendorId: !!entry.splitFundingByVendorId,
+      vendorFundingProductPreferences: Array.isArray(
+        entry.vendorFundingProductPreferences
+      )
+        ? entry.vendorFundingProductPreferences
+        : [],
     };
   };
+
+  checkAmcAmount = (index: number, transactionAmcCodeList: string[], schemeAmountList: any[], schemeList: any[], tran_amount: any) => {
+    try {
+
+      const lengths = [schemeAmountList, schemeList, transactionAmcCodeList].map(list => list.length);
+
+      if (transactionAmcCodeList.length == 1 && schemeAmountList.length == 1 && schemeList.length == 1 && schemeAmountList[index] == 0)
+        return tran_amount
+
+      if (schemeAmountList.length !== schemeList.length) return 0
+
+      if (new Set(lengths).size !== 1) return 0;
+
+      return schemeAmountList[index] || 0
+
+    } catch (error) {
+
+    }
+  }
 
   calCulateTday(groupedTransactions: any, key: any, item: any) {
     try {
@@ -1511,27 +2551,6 @@ class ReconTaskCreateTask {
     bufferMinutes: number = 3,
     testDate?: Date
   ): boolean {
-    // const now = testDate || new Date();
-    // const currentMinutes = now.getUTCMinutes();
-    // const currentSeconds = now.getUTCSeconds();
-    // const currentHours = now.getUTCHours();
-
-    // const totalMinutes = currentHours * 60 + currentMinutes;
-    // const minutesIntoCurrentInterval = totalMinutes % intervalInMinutes;
-
-    // let minutesUntilNextTrigger: number;
-
-    // // ✅ Fix: block at exact trigger time
-    // if (minutesIntoCurrentInterval === 0 && currentSeconds === 0) {
-    //   minutesUntilNextTrigger = 0;
-    // } else {
-    //   minutesUntilNextTrigger = intervalInMinutes - minutesIntoCurrentInterval;
-    //   if (currentSeconds > 0) {
-    //     minutesUntilNextTrigger -= 1;
-    //   }
-    // }
-
-    // return minutesUntilNextTrigger <= bufferMinutes;
     const now = testDate || new Date();
 
     // Convert UTC to IST

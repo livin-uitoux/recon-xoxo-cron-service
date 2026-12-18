@@ -1,10 +1,9 @@
 import ErrorLog from "../../database/models/errorLogs"; // Adjust the path as needed
-import { sequelize } from '../../database/database'
+import {sequelize} from '../../database/database'
 class ErrorLogs {
-  constructor() { }
+  constructor() {}
 
-  storeError = async (data: any) => {
-
+  storeError = async (data: any) => {    
     const errorMessage = data?.message ?? "";
     const bankName = data?.bankName ?? "";
     const productName = data?.productName ?? ""; // ✅ Fixed casing
@@ -16,7 +15,7 @@ class ErrorLogs {
 
     try {
       // console.log(errorMessage,"errorMessage");
-
+      
       await ErrorLog.create({
         errorMessage,
         bankName,
@@ -32,18 +31,19 @@ class ErrorLogs {
     }
   };
 
+
   deleteAllErrorLogs = async () => {
     try {
-
+      
       // await sequelize.query('TRUNCATE TABLE "xoxoschema"."reconErrorLogs" "createdAt" ');
       await sequelize.query(`
         DELETE FROM "xoxoschema"."reconErrorLogs"
         WHERE "createdAt" < NOW() - INTERVAL '2 day'
       `);
-
+      
     } catch (error) {
-      console.log("deleteAllErrorLogs : ", error);
-
+      console.log("deleteAllErrorLogs : ",error);
+      
       throw error
     }
   }

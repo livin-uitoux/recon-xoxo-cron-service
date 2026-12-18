@@ -1,6 +1,12 @@
 import client from "../../database/pgDatabaseForMaster";
 import { getAcquirerCategorySid } from "../../helpers/reconPricingCalculate";
 import ErrorLog from "../../database/models/errorLogs"; // Adjust import path as needed
+
+const TEMP_TXN_LEVEL_AMC_MID = "991706";
+const TEMP_TXN_LEVEL_AMC_SIDS = new Set(["772806", "773970"]);
+const TEMP_TXN_LEVEL_AMC_VENDORS = new Set(["RBL-CC", "RBL-DC"]);
+const TEMP_TXN_LEVEL_AMC_PRODUCTS = new Set(["CC", "DC"]);
+
 class MerchantAndSubBiller {
   async getTheMerchantPricingDetails(
     acquirerName: any,
@@ -13,7 +19,8 @@ class MerchantAndSubBiller {
     templatesId: any,
     categoryId: any,
     subCategoryId: any,
-    getAtomBankMerSub: any
+    getAtomBankMerSub: any,
+    getAcqCatAndSubId: any
   ) {
 
     const verifyAtomBankAfterPricing: any = {}
@@ -31,24 +38,77 @@ SELECT
   ms."settlementTatId",
   ms."fundingBank",
   ms."beneficiaryCode",
+  ms."enableImpsSettlement",
+  ms."impsBeneficiaryCode",
   ms."cutOffTime",
+  ms."splitFundingByVendorId",
+  ms."vendorFundingProductPreferences",
   st."settlementTat",
+  ms."isHoliday",
   ms."weekEndSettlement",
+  ms."weekEndDay",
+  ms."id" AS "settlementId",
+  ms."productName" AS "settlementProductName",
   mp."acquirerSettlementModeId",
   mp."merchantSettlementModeId",
   sm1."settlementMode" AS "acquirerSettlementMode",
   sm2."settlementMode" AS "merchantSettlementMode",
   rcm."reconConfigStatus",
-  rcm."reconConfigApprovalStatus"
+  rcm."reconConfigApprovalStatus",
+  msc."subCategory",
+  mc."category",
+  mc."id" AS "merchantCategoryId",
+  msc."category" AS "merchantSubCategoryId",
+  mp."cardVariantId",
+  cv."productName" AS "cardVariantName"
 FROM masterschema."merchantProductPricings" mp
-LEFT JOIN masterschema."merchantOnboardings" mo ON mo."id" = mp."merchantId"
-LEFT JOIN masterschema."subBillers" sb ON sb."id" = mp."subBillerId"
-LEFT JOIN masterschema."reconConfigMappings" rcm ON rcm."merchantId" = mo."id" AND rcm."subBillerId" = sb."id" AND rcm."templateId" = $5
-LEFT JOIN masterschema."products" p ON p."id" = mp."productId"
-LEFT JOIN masterschema."merchantSettlements" ms ON mp."merchantId" = ms."merchantId" AND mp."subBillerId" = ms."subBillerId"
-LEFT JOIN masterschema."settlementTats" st ON ms."settlementTatId" = st."id"
-LEFT JOIN masterschema."settlementModes" sm1 ON mp."acquirerSettlementModeId" = sm1."id"
-LEFT JOIN masterschema."settlementModes" sm2 ON mp."merchantSettlementModeId" = sm2."id"
+LEFT JOIN masterschema."merchantOnboardings" mo
+  ON mo."id" = mp."merchantId"
+LEFT JOIN masterschema."subBillers" sb
+  ON sb."id" = mp."subBillerId"
+LEFT JOIN masterschema."reconConfigMappings" rcm
+  ON rcm."merchantId" = mo."id"
+ AND rcm."subBillerId" = sb."id"
+ AND rcm."templateId" = $5
+LEFT JOIN masterschema."products" p
+  ON p."id" = mp."productId"
+LEFT JOIN masterschema."products" cv
+  ON cv."id" = mp."cardVariantId" 
+LEFT JOIN masterschema."merchantSettlements" ms
+  ON ms."id" = (
+      SELECT ms1."id"
+      FROM masterschema."merchantSettlements" ms1
+      WHERE ms1."merchantId" = mp."merchantId"
+        AND ms1."subBillerId" = mp."subBillerId"
+        AND (
+              (
+                ms1."productName" = ANY($6::text[])
+                AND ms1."isActive" = true
+              )
+           OR ms1."type" = 'DEFAULT'
+        )
+      ORDER BY
+        CASE
+          WHEN ms1."productName" = ANY($6::text[]) 
+               AND ms1."isActive" = true THEN 1
+          WHEN ms1."type" = 'DEFAULT' THEN 2
+          ELSE 3
+        END,
+        ms1."id"
+      LIMIT 1
+  )
+
+LEFT JOIN masterschema."settlementTats" st
+  ON ms."settlementTatId" = st."id"
+LEFT JOIN masterschema."settlementModes" sm1
+  ON mp."acquirerSettlementModeId" = sm1."id"
+LEFT JOIN masterschema."settlementModes" sm2
+  ON mp."merchantSettlementModeId" = sm2."id"
+LEFT JOIN masterschema."merchantCategories" mc
+  ON mc."id" = mo."categoryId"
+LEFT JOIN masterschema."merchantSubCategories" msc
+  ON msc."category" = mo."subCategoryId"
+
 WHERE
    mo."id" = ANY($1)
   AND mo."isActive" = true
@@ -87,6 +147,10 @@ WHERE
       const acquirerArray = Array.isArray(acquirerId)
         ? acquirerId
         : [acquirerId];
+      const productNameArray = Array.isArray(productName)
+        ? productName
+        : [productName];
+
 
       const merchatQuery = `
       SELECT 
@@ -112,6 +176,8 @@ WHERE
       const getVerifyMerchantCodeList: any = [];
       const getBankIfNotCategory: any = [];
       for (let index = 0; index < getMerchant.rows.length; index++) {
+
+        
         const element = getMerchant.rows[index];
 
         getMerchantId.push(element.id);
@@ -147,6 +213,7 @@ WHERE
         productArray,
         acquirerArray,
         templatesId,
+        productNameArray,
       ]);
 
       const categoryQuery = `select * from 
@@ -288,26 +355,89 @@ masterschema."merchantCategories" where status = true `);
           });
         }
       }
+
+      let onboardingBankAtom = true
       result.rows.forEach(async (row: any) => {
+        if(row.cardVariantId !== null){
+          row.parentService = row.productName 
+          row.productName = row.cardVariantName 
+        }else{
+          row.parentService = null 
+        }
+       onboardingBankAtom = true
         const missingFields = [];
         const bankName =
           row.atomRefId == null
             ? ""
             : row.atomRefId.split("{}")[1].toLocaleLowerCase();
-
-        if (row.fieldValues && row.isActive) {
+         const checkIsCategory = row.merchantSettlementMode?.toLowerCase() !== ('Gross').toLocaleLowerCase() || row.acquirerSettlementMode?.toLowerCase() !== ('Gross').toLocaleLowerCase()
+   const atomPart =
+  row.atomRefId && row.atomRefId.includes("{}")
+    ? row.atomRefId.split("{}")[1] || ""
+    : "";
+const isVariant = row.cardVariantId !== null;
+// productName is already the variant name for variants, so this is the variant's own key
+const acqConfig = getAcqCatAndSubId?.[`${row.productName}-${atomPart}`];
+         if (row.fieldValues && row.isActive && checkIsCategory ) {
           const { categoryIds, subCategoryIds }: any = getAcquirerCategorySid([
             JSON.parse(row.fieldValues),
           ]);
+        
+          if (isVariant) {
+            // Acquirer variant configuration is optional
+            if (acqConfig) {
+              const acqCats = (acqConfig.categoryId ?? []).map(Number);
+              const acqSubCats = (acqConfig.subCategoryId ?? []).map(Number);
 
+              // Validate merchant categories only when acquirer variant exists
+              const missingCategories = categoryIds.filter(
+                (id: any) => !acqCats.includes(Number(id))
+              );
+
+              const missingSubCategories = subCategoryIds.filter(
+                (id: any) => !acqSubCats.includes(Number(id))
+              );
+
+              if (missingCategories.length > 0) {
+                onboardingBankAtom = false;
+
+                const names = missingCategories
+                  .map(
+                    (id: any) =>
+                      getTotalCategory.find((x: any) => x.id == id)?.category ??
+                      `ID ${id}`
+                  )
+                  .join(", ");
+
+                missingFields.push(
+                  `Card Variant ${row.productName} category mismatch. Missing in Acquirer Variant Configuration: ${names}`
+                );
+              }
+
+              if (missingSubCategories.length > 0) {
+                onboardingBankAtom = false;
+
+                const names = missingSubCategories
+                  .map(
+                    (id: any) =>
+                      getTotalSubCategory.find((x: any) => x.id == id)?.subCategory ??
+                      `ID ${id}`
+                  )
+                  .join(", ");
+
+                missingFields.push(
+                  `Card Variant ${row.productName} sub category mismatch. Missing in Acquirer Variant Configuration: ${names}`
+                );
+              }
+            }
+
+            // If acqConfig does not exist, skip variant category/subcategory validation.
+          } else {
           if (acquirerCategory && categoryIds.length > 0) {
             for (let i = 0; i < categoryIds.length; i++) {
               const getCategoryId: any = acquirerCategory.filter(
                 (task: any) => task.id == categoryIds[i] && task.status == true
               );
-              if (row.subBillerCode == '772408') {
-                console.log("acquirerCategory :", { acquirerCategory });
-              }
 
               if (getCategoryId.length === 0) {
                 const getCategory = getTotalCategory.filter(
@@ -333,7 +463,7 @@ masterschema."merchantCategories" where status = true `);
               }
             }
           }
-
+ 
           // if(acquirerCategory && categoryIds.length > 0 )
           // {
           //   for(let i = 0;i<categoryIds.length;i++) {
@@ -353,7 +483,6 @@ masterschema."merchantCategories" where status = true `);
           // }
 
           // Sub-category validation
-          console.log("subCategoryIds : ", { productName, acquirerName, row, acquirerCategory, acquirerSubCategory, subCategoryIds });
           if (acquirerSubCategory && subCategoryIds.length > 0) {
             for (let i = 0; i < subCategoryIds.length; i++) {
               const getSubCategoryId: any = acquirerSubCategory.filter(
@@ -384,13 +513,19 @@ masterschema."merchantCategories" where status = true `);
             }
           }
         }
+     
+          
+        }
 
         // if (row.reconConfigStatus !== "Approved" )
         //   missingFields.push("Need to Approved recon Config Status ");
         // if (row.reconConfigApprovalStatus !== "Approved")
         //   missingFields.push("Need to Approved recon Config Approval Status");
-        if (!row.merchantPricingIsActive)
+      //  const isVariant = row.cardVariantId !== null;
+        if (!row.merchantPricingIsActive) {
+          if (isVariant) return;   // inactive variant: nothing to validate or emit
           missingFields.push("Merchant Product Pricing is InActive .");
+        }
         if (row.reconConfigStatus == null)
           missingFields.push(
             "Subbiller not configured for the specific Template "
@@ -407,16 +542,97 @@ masterschema."merchantCategories" where status = true `);
         if (!row.productName) missingFields.push("productName");
         if (!row.settlementTat) missingFields.push("settlementTat");
         if (!row.fundingBank) missingFields.push("fundingBank");
-        if (!row.fieldValues)
-          missingFields.push(`${row.productName} Merchant Pricing Details`);
+        if (!row.fieldValues) {
+//        const atomPart =
+//   row.atomRefId && row.atomRefId.includes("{}")
+//     ? row.atomRefId.split("{}")[1] || ""
+//     : "";
+
+// const pricingKey = `${row.productName}-${atomPart}`;
+          // const acqProductConfig = getAcqCatAndSubId?.[pricingKey];
+          const acqProductConfig = acqConfig;
+          if (
+            row.isActive &&
+            row.merchantSettlementMode?.toLowerCase() === "gross" &&
+            acqProductConfig
+          ) {
+            // Build dummy pricing using merchant's category/subCategory from the row,
+            // but only if the category is present in the acquirer's configured list.
+            const merCatId = row.merchantCategoryId;
+            const merSubCatId = row.merchantSubCategoryId;
+            
+              
+            const catInAcq = acqProductConfig.categoryId?.includes(merCatId);
+            const subCatInAcq = acqProductConfig.subCategoryId?.includes(merSubCatId);
+
+            if (catInAcq) {
+              const dummySlabKey = `TransactionFeeiscategorySlab${merCatId}`;
+
+              const dummySubCategory = subCatInAcq
+                ? [
+                    {
+                      id: merSubCatId,
+                      gst: "0",
+                      flat: "0",
+                      type: "value",
+                      symbol: ">",
+                      operator: "greaterthan",
+                      surcharge: "no",
+                      percentage: "",
+                      greaterthan: "0",
+                      subCategoryId: merSubCatId,
+                    },
+                  ]
+                : [];
+
+              const dummySlab: any = {
+                id: merCatId,
+                gst: "0",
+                flat: "0",
+                type: "value",
+                symbol: ">",
+                operator: "greaterthan",
+                surcharge: "no",
+                categoryId: merCatId,
+                percentage: "",
+                greaterthan: "0",
+                isMandatory: true,
+                subCategory: dummySubCategory,
+                categorySlab: [],
+              };
+
+              row._dummyFieldValues = JSON.stringify({
+                productId: row.productParentId ?? row.productId,
+                serviceId: row.productId,
+                [dummySlabKey]: [dummySlab],
+              });
+            } else {
+             onboardingBankAtom = false 
+              missingFields.push(`${row.category} Need to add this category in Acquirer Pricing for providing Merchant Pricing Details for ${row.productName} .` );
+            }
+          } else {
+            if(!acqProductConfig)
+           {
+            if (!isVariant) {
+              onboardingBankAtom = false;
+              missingFields.push(`Acquirer Pricing need to be configured for ${row.productName}`);
+            }
+          }
+          if(row.merchantSettlementMode?.toLowerCase() === "net" && !row.fieldValues && row.isActive) {
+             missingFields.push(`Merchant Pricing need to be configured for ${row.productName}`)
+          }
+          }
+        }
         if (row.acquirerSettlementMode == null)
           missingFields.push("acquirerSettlementMode");
         if (row.merchantSettlementMode == null)
           missingFields.push("merchantSettlementMode");
         if (!row.beneficiaryCode) missingFields.push("beneficiaryCode");
+        if (row.enableImpsSettlement === true && !String(row.impsBeneficiaryCode || "").trim()) {
+          missingFields.push("impsBeneficiaryCode");
+        }
         if (!row.cutOffTime) missingFields.push("cutOffTime");
         if (missingFields.length > 0) {
-
           // add only if atom bank for ignore the transaction for providing bank
           if (
             typeof row.atomRefId === "string" &&
@@ -440,14 +656,16 @@ masterschema."merchantCategories" where status = true `);
           });
         } else if (row.merchantStatus == "3" && row.merchantActive) {
 
-
           // Only add valid entries to final response
           function pushValidEntry() {
+            const resolvedFieldValues = row.fieldValues ?? row._dummyFieldValues ?? null;
             validEntries.push({
               service: row.productName,
+              parentService: row.parentService,
               atomBankName: bankName,
               merchantId: row.merchantCode,
               subBillerId: row.subBillerCode,
+              settlementId: row.settlementId,
               merchantDBId: row.merchantId,
               subBillerName: row.subBillerName,
               merchantName: row.merchantLegalName,
@@ -459,13 +677,25 @@ masterschema."merchantCategories" where status = true `);
               merchantSettlementMode: row.merchantSettlementMode,
               fundingBank: row.fundingBank,
               beneficiaryCode: row.beneficiaryCode,
+              enableImpsSettlement: row.enableImpsSettlement === true,
               cutOffTime: row.cutOffTime,
               isAmcCodeExists: false,
               amcCodes: [],
               allowsWeekendSettlement:
                 row.weekEndSettlement == "1" ? true : false,
-              merchantFlatFee: row.fieldValues
-                ? JSON.parse(row.fieldValues)
+              splitFundingByVendorId:
+                row.splitFundingByVendorId === true ||
+                row.splitFundingByVendorId === 1 ||
+                row.splitFundingByVendorId === "true",
+              vendorFundingProductPreferences: Array.isArray(
+                row.vendorFundingProductPreferences
+              )
+                ? row.vendorFundingProductPreferences
+                : [],
+              isHoliday: row.isHoliday,
+              weekEndDay: row.weekEndDay,
+              merchantFlatFee: resolvedFieldValues
+                ? JSON.parse(resolvedFieldValues)
                 : null,
             });
           }
@@ -490,7 +720,8 @@ masterschema."merchantCategories" where status = true `);
                 verifyAtomBankAfterPricing[key] = {
                   merchantId: row.merchantCode,
                   subBillerId: row.subBillerCode,
-                  bankName: [safeBankName]
+                  bankName: [safeBankName],
+                  onboardingBank: !onboardingBankAtom ? [safeBankName] : [] 
                 }
               }
               else {
@@ -514,12 +745,21 @@ masterschema."merchantCategories" where status = true `);
       // if (validEntries.length == 0) {
       //   return { status: "error", message: "No subBiller pricing configured for the specified Acquirer and Product ." };
       // }
+      const merchantActiveVariants = result.rows
+        .filter((r: any) => r.cardVariantId !== null && r.merchantPricingIsActive)
+        .map((r: any) => ({
+          merchantId: r.merchantCode,
+          subBillerId: r.subBillerCode,
+          parentService: r.parentService,   // still the parent name at this point
+          service: r.cardVariantName,
+        }));
 
       return {
         status: "success",
         validEntries,
         getBankIfNotCategory,
         verifyAtomBankAfterPricing,
+        merchantActiveVariants,
         ...(errorLogs.length > 0 && {
           message: "Some entries were removed due to missing data.",
           errorLogs,
@@ -532,10 +772,379 @@ masterschema."merchantCategories" where status = true `);
     }
   }
 
+  isTempFcapRblTxnLevelAmcRow = (row: any) => {
+    const mid = String(row?.cp_merchant_id || row?.merchantId || "").trim();
+    const sid = String(row?.subbiller_id || row?.subBillerId || "").trim();
+    const vendor = String(row?.vendor_id || "").trim().toUpperCase();
+    return (
+      mid === TEMP_TXN_LEVEL_AMC_MID &&
+      TEMP_TXN_LEVEL_AMC_SIDS.has(sid) &&
+      TEMP_TXN_LEVEL_AMC_VENDORS.has(vendor)
+    );
+  };
+
+  isTempFcapRblTxnLevelAmcScope = (
+    acquirerName: any,
+    productName: any,
+    getCampsData: any[] = []
+  ) => {
+    const product = String(productName || "").trim().toUpperCase();
+    const acquirer = String(acquirerName || "").trim().toUpperCase();
+    if (!TEMP_TXN_LEVEL_AMC_PRODUCTS.has(product)) return false;
+    if (!acquirer.includes("RBL")) return false;
+    return (getCampsData || []).some((row: any) =>
+      this.isTempFcapRblTxnLevelAmcRow(row)
+    );
+  };
+
+  isTempFcapRblTxnLevelAmcEntry = (entry: any) =>
+    String(entry?.merchantId || "").trim() === TEMP_TXN_LEVEL_AMC_MID &&
+    TEMP_TXN_LEVEL_AMC_SIDS.has(String(entry?.subBillerId || "").trim());
+
+  applySidSkipAmcCheck = async (
+    merchantIds: number[],
+    uniqueSubBillerCodes: string[],
+    amcCodeMapping: any
+  ) => {
+    if (!amcCodeMapping || Object.keys(amcCodeMapping).length === 0) return;
+    if (!merchantIds.length || !uniqueSubBillerCodes.length) return;
+    const skipFlagResult = await client.query(
+      `
+      SELECT mo."merchantCode", sb."subBillerCode"
+      FROM masterschema."merchantSettlements" ms
+      JOIN masterschema."merchantOnboardings" mo
+        ON ms."merchantId" = mo."id"
+      JOIN masterschema."subBillers" sb
+        ON ms."subBillerId" = sb."id"
+      WHERE mo."id" = ANY($1)
+        AND sb."subBillerCode" = ANY($2)
+        AND ms."hasSplitSettlement" = true
+        AND ms."skipAmcCheck" = true
+        AND ms."deletedAt" IS NULL
+      `,
+      [merchantIds, uniqueSubBillerCodes]
+    );
+    skipFlagResult.rows.forEach((row: any) => {
+      const key = `${row.merchantCode}-${row.subBillerCode}`;
+      if (amcCodeMapping[key]) {
+        amcCodeMapping[key].skipAmcCheck = true;
+      }
+    });
+  };
+
   async getAmcCodeMappingAndValidate(
     merchantCodes: any[],
     subBillerCodes: any[],
+    validEntries: any[],
+    context: {
+      getCampsData?: any[];
+      acquirerName?: string;
+      productName?: string;
+    } = {}
+  ) {
+    try {
+      const useTxnLevel = this.isTempFcapRblTxnLevelAmcScope(
+        context.acquirerName,
+        context.productName,
+        context.getCampsData || []
+      );
+
+      if (!useTxnLevel) {
+        return this.getAmcCodeMappingAndValidateAll(
+          merchantCodes,
+          subBillerCodes,
+          validEntries
+        );
+      }
+
+      const fcapEntries = (validEntries || []).filter((entry: any) =>
+        this.isTempFcapRblTxnLevelAmcEntry(entry)
+      );
+      const otherEntries = (validEntries || []).filter(
+        (entry: any) => !this.isTempFcapRblTxnLevelAmcEntry(entry)
+      );
+
+      let amcCodeMapping: any = {};
+
+      if (fcapEntries.length > 0) {
+        const batchAmcCodes = (context.getCampsData || [])
+          .filter((row: any) => this.isTempFcapRblTxnLevelAmcRow(row))
+          .map((row: any) => row.amc_code)
+          .filter(Boolean);
+        const txnResult = await this.getAmcCodeMappingAndValidateTxnLevel(
+          [TEMP_TXN_LEVEL_AMC_MID],
+          [...TEMP_TXN_LEVEL_AMC_SIDS],
+          fcapEntries,
+          batchAmcCodes
+        );
+        amcCodeMapping = {
+          ...amcCodeMapping,
+          ...(txnResult.amcCodeMapping || {}),
+        };
+      }
+
+      if (otherEntries.length > 0) {
+        const otherMerchantCodes = [
+          ...new Set(otherEntries.map((entry: any) => entry.merchantId)),
+        ];
+        const otherSubBillerCodes = [
+          ...new Set(otherEntries.map((entry: any) => entry.subBillerId)),
+        ];
+        const oldResult = await this.getAmcCodeMappingAndValidateAll(
+          otherMerchantCodes,
+          otherSubBillerCodes,
+          otherEntries
+        );
+        amcCodeMapping = {
+          ...amcCodeMapping,
+          ...(oldResult.amcCodeMapping || {}),
+        };
+      }
+
+      return {
+        status: "success",
+        amcCodeMapping,
+        validEntries,
+      };
+    } catch (error: any) {
+      console.error("Error in getAmcCodeMappingAndValidate:", error);
+      return {
+        status: "error",
+        message: `Error fetching AMC code mapping: ${error.message}`,
+        amcCodeMapping: {},
+        validEntries: validEntries || [],
+      };
+    }
+  }
+
+  async getAmcCodeMappingAndValidateAll(
+    merchantCodes: any[],
+    subBillerCodes: any[],
     validEntries: any[]
+  ) {
+    try {
+      const uniqueMerchantCodes = [...new Set(merchantCodes)];
+      const uniqueSubBillerCodes = [...new Set(subBillerCodes)];
+
+      if (uniqueMerchantCodes.length === 0 || uniqueSubBillerCodes.length === 0) {
+        return {
+          status: "success",
+          amcCodeMapping: {},
+          validEntries,
+        };
+      }
+
+      const merchantQuery = `
+        SELECT 
+          mo."id",
+          mo."merchantCode",
+          mo."merchantLegalName"
+        FROM masterschema."merchantOnboardings" mo
+        WHERE 
+          mo."merchantCode" = ANY($1);
+      `;
+
+      const getMerchant = await client.query(merchantQuery, [uniqueMerchantCodes]);
+
+      if (getMerchant.rowCount === 0) {
+        return {
+          status: "success",
+          amcCodeMapping: {},
+          validEntries,
+        };
+      }
+
+      const merchantIdMap = new Map<string, number>();
+      getMerchant.rows.forEach((row: any) => {
+        merchantIdMap.set(row.merchantCode, row.id);
+      });
+
+      const merchantIds = Array.from(merchantIdMap.values());
+
+      const settlementIds = [
+        ...new Set(
+          validEntries
+            .map((entry: any) => entry.settlementId)
+            .filter(Boolean)
+        ),
+      ];
+      if (settlementIds.length === 0) {
+        return {
+          status: "success",
+          amcCodeMapping: {},
+          validEntries,
+        };
+      }
+
+      const amcCodeQuery = `
+          SELECT
+            mo."merchantCode",
+            sb."subBillerCode",
+            ms."id" AS "settlementId",
+            ms."productName",
+            ms."hasSplitSettlement",
+            ms."skipAmcCheck",
+            rasc."amcCode",
+            mss."accountNo",
+            mss."impsBeneficiaryCode",
+            rasc."fundName"
+          FROM masterschema."merchantSettlements" ms
+          LEFT JOIN masterschema."merchantOnboardings" mo
+            ON ms."merchantId" = mo."id"
+          LEFT JOIN masterschema."subBillers" sb
+            ON ms."subBillerId" = sb."id"
+          LEFT JOIN masterschema."merchantSplitSettlements" mss
+            ON ms."id" = mss."settlementId"
+          AND (
+                (
+                  ms."type" = 'DEFAULT'
+                  AND (
+                      mss."deletedAt" IS NULL
+                      AND mss."isActive" = true
+                  )
+                )
+                OR
+                (
+                  ms."type" = 'PRODUCT'
+                  AND mss."isActive" = true
+                )
+          )
+          LEFT JOIN masterschema."rtaAmcSplitConfigs" rasc
+            ON mss."rtaAmcSplitConfigId" = rasc."id"
+          WHERE
+            mo."id" = ANY($1)
+            AND sb."subBillerCode" = ANY($2)
+            AND ms."id" = ANY($3)
+            AND ms."hasSplitSettlement" = true;
+        `;
+
+      const amcCodeResult = await client.query(amcCodeQuery, [
+        merchantIds,
+        uniqueSubBillerCodes,
+        settlementIds,
+      ]);
+
+      const amcCodeMapping: any = {};
+
+      const upsertAmcEntry = (
+        list: any[],
+        code?: string | null,
+        accountNo?: string | null,
+        fundName?: string | null,
+        impsBeneficiaryCode?: string | null
+      ) => {
+        if (!code) return;
+        const normalized = code.toLowerCase().trim();
+
+        const existing = list.find((entry: any) => {
+          if (!entry) return false;
+          if (typeof entry === "string") {
+            return entry.toLowerCase().trim() === normalized;
+          }
+          return (
+            typeof entry === "object" &&
+            entry.code &&
+            entry.code.toLowerCase().trim() === normalized
+          );
+        });
+
+        if (!existing) {
+          list.push({
+            code,
+            accountNo: accountNo || null,
+            fundName: fundName || null,
+            impsBeneficiaryCode: impsBeneficiaryCode || null,
+          });
+        } else if (typeof existing === "object") {
+          if (!existing.accountNo && accountNo) {
+            existing.accountNo = accountNo;
+          }
+          if (!existing.fundName && fundName) {
+            existing.fundName = fundName;
+          }
+          if (!existing.impsBeneficiaryCode && impsBeneficiaryCode) {
+            existing.impsBeneficiaryCode = impsBeneficiaryCode;
+          }
+        }
+      };
+
+      amcCodeResult.rows.forEach((row: any) => {
+        if (row.merchantCode && row.subBillerCode && row.hasSplitSettlement) {
+          const key = `${row.merchantCode}-${row.subBillerCode}`;
+
+          if (!amcCodeMapping[key]) {
+            amcCodeMapping[key] = {
+              merchantId: row.merchantCode,
+              subBillerId: row.subBillerCode,
+              amcCodes: [],
+              hasSplitSettlement: row.hasSplitSettlement,
+              skipAmcCheck: !!row.skipAmcCheck,
+            };
+          } else if (row.skipAmcCheck) {
+            amcCodeMapping[key].skipAmcCheck = true;
+          }
+
+          if (row.amcCode) {
+            upsertAmcEntry(
+              amcCodeMapping[key].amcCodes,
+              row.amcCode,
+              row.accountNo,
+              row.fundName,
+              row.impsBeneficiaryCode
+            );
+          }
+
+          const matchingEntries = validEntries.filter(
+            (entry: any) =>
+              entry.merchantId === row.merchantCode &&
+              entry.subBillerId === row.subBillerCode
+          );
+
+          matchingEntries.forEach((matchingEntry: any) => {
+            matchingEntry.isAmcCodeExists = true;
+            if (row.amcCode) {
+              if (!Array.isArray(matchingEntry.amcCodes)) {
+                matchingEntry.amcCodes = [];
+              }
+              upsertAmcEntry(
+                matchingEntry.amcCodes,
+                row.amcCode,
+                row.accountNo,
+                row.fundName,
+                row.impsBeneficiaryCode
+              );
+            }
+          });
+        }
+      });
+
+      await this.applySidSkipAmcCheck(
+        merchantIds,
+        uniqueSubBillerCodes,
+        amcCodeMapping
+      );
+
+      return {
+        status: "success",
+        amcCodeMapping,
+        validEntries,
+      };
+    } catch (error: any) {
+      console.error("Error in getAmcCodeMappingAndValidateAll:", error);
+      return {
+        status: "error",
+        message: `Error fetching AMC code mapping: ${error.message}`,
+        amcCodeMapping: {},
+        validEntries: validEntries || [],
+      };
+    }
+  }
+
+  async getAmcCodeMappingAndValidateTxnLevel(
+    merchantCodes: any[],
+    subBillerCodes: any[],
+    validEntries: any[],
+    transactionAmcCodes: string[] = []
   ) {
     try {
       // Remove duplicates from merchantCodes and subBillerCodes
@@ -580,118 +1189,179 @@ masterschema."merchantCategories" where status = true `);
       const merchantIds = Array.from(merchantIdMap.values());
 
       // Query to get split settlement AMC codes
-      const amcCodeQuery = `
-        SELECT
-          mo."merchantCode",
-          sb."subBillerCode",
-          ms."hasSplitSettlement",
-          rasc."amcCode",
-          mss."accountNo",
-          rasc."fundName"
+      const settlementIds = [
+        ...new Set(
+          validEntries
+            .map((entry: any) => entry.settlementId)
+            .filter(Boolean)
+        ),
+      ];
+      if (settlementIds.length === 0) {
+        return {
+          status: "success",
+          amcCodeMapping: {},
+          validEntries,
+        };
+      }
 
-        FROM masterschema."merchantSettlements" ms
-        LEFT JOIN masterschema."merchantOnboardings" mo ON ms."merchantId" = mo."id"
-        LEFT JOIN masterschema."subBillers" sb ON ms."subBillerId" = sb."id"
-        LEFT JOIN masterschema."merchantSplitSettlements" mss ON ms."id" = mss."settlementId" AND mss."deletedAt" IS NULL
-        LEFT JOIN masterschema."rtaAmcSplitConfigs" rasc ON mss."rtaAmcSplitConfigId" = rasc."id"
-        WHERE
-          mo."id" = ANY($1)
-          AND sb."subBillerCode" = ANY($2)
-          AND ms."hasSplitSettlement" = true;
-      `;
 
-      const amcCodeResult = await client.query(amcCodeQuery, [
+      const uniqueTxnAmcCodes = [
+        ...new Set(
+          (transactionAmcCodes || [])
+            .flatMap((code: string) => String(code || "").split(/[-,]/))
+            .map((code: string) => code.toLowerCase().trim())
+            .filter(Boolean)
+        ),
+      ];
+
+      const splitFlagQuery = `
+          SELECT DISTINCT
+            mo."merchantCode",
+            sb."subBillerCode",
+            ms."hasSplitSettlement",
+            ms."skipAmcCheck"
+          FROM masterschema."merchantSettlements" ms
+          JOIN masterschema."merchantOnboardings" mo
+            ON ms."merchantId" = mo."id"
+          JOIN masterschema."subBillers" sb
+            ON ms."subBillerId" = sb."id"
+          WHERE
+            mo."id" = ANY($1)
+            AND sb."subBillerCode" = ANY($2)
+            AND ms."id" = ANY($3)
+            AND ms."hasSplitSettlement" = true;
+        `;
+
+      const splitFlagResult = await client.query(splitFlagQuery, [
         merchantIds,
         uniqueSubBillerCodes,
+        settlementIds,
       ]);
 
-      // Build AMC code mapping grouped by merchant-sub-biller pair
       const amcCodeMapping: any = {};
+      const validEntryByKey = new Map<string, any[]>();
+      validEntries.forEach((entry: any) => {
+        const key = `${entry.merchantId}-${entry.subBillerId}`;
+        if (!validEntryByKey.has(key)) validEntryByKey.set(key, []);
+        validEntryByKey.get(key)!.push(entry);
+      });
 
-      const upsertAmcEntry = (list: any[], code?: string | null, accountNo?: string | null, fundName?: string | null) => {
+      splitFlagResult.rows.forEach((row: any) => {
+        if (!row.merchantCode || !row.subBillerCode) return;
+        const key = `${row.merchantCode}-${row.subBillerCode}`;
+        if (!amcCodeMapping[key]) {
+          amcCodeMapping[key] = {
+            merchantId: row.merchantCode,
+            subBillerId: row.subBillerCode,
+            amcCodes: [],
+            hasSplitSettlement: true,
+            skipAmcCheck: !!row.skipAmcCheck,
+          };
+        } else if (row.skipAmcCheck) {
+          amcCodeMapping[key].skipAmcCheck = true;
+        }
+        (validEntryByKey.get(key) || []).forEach((entry: any) => {
+          entry.isAmcCodeExists = true;
+          if (!Array.isArray(entry.amcCodes)) entry.amcCodes = [];
+        });
+      });
+
+      await this.applySidSkipAmcCheck(
+        merchantIds,
+        uniqueSubBillerCodes,
+        amcCodeMapping
+      );
+
+      if (uniqueTxnAmcCodes.length === 0 || Object.keys(amcCodeMapping).length === 0) {
+        return {
+          status: "success",
+          amcCodeMapping,
+          validEntries,
+        };
+      }
+
+      const amcCodeQuery = `
+          SELECT
+            mo."merchantCode",
+            sb."subBillerCode",
+            rasc."amcCode",
+            mss."accountNo",
+            mss."impsBeneficiaryCode",
+            rasc."fundName"
+          FROM masterschema."merchantSplitSettlements" mss
+          JOIN masterschema."merchantSettlements" ms
+            ON ms."id" = mss."settlementId"
+          JOIN masterschema."merchantOnboardings" mo
+            ON ms."merchantId" = mo."id"
+          JOIN masterschema."subBillers" sb
+            ON ms."subBillerId" = sb."id"
+          JOIN masterschema."rtaAmcSplitConfigs" rasc
+            ON mss."rtaAmcSplitConfigId" = rasc."id"
+          WHERE
+            ms."id" = ANY($1)
+            AND LOWER(TRIM(rasc."amcCode")) = ANY($2::text[])
+            AND mss."isActive" = true
+            AND (
+              ms."type" = 'PRODUCT'
+              OR mss."deletedAt" IS NULL
+            );
+        `;
+
+      const amcCodeResult = await client.query(amcCodeQuery, [
+        settlementIds,
+        uniqueTxnAmcCodes,
+      ]);
+
+      const upsertAmcEntry = (
+        list: any[],
+        seen: Set<string>,
+        code?: string | null,
+        accountNo?: string | null,
+        fundName?: string | null,
+        impsBeneficiaryCode?: string | null
+      ) => {
         if (!code) return;
         const normalized = code.toLowerCase().trim();
-
-        const existing = list.find((entry: any) => {
-          if (!entry) return false;
-          if (typeof entry === "string") {
-            return entry.toLowerCase().trim() === normalized;
-          }
-          return (
-            typeof entry === "object" &&
-            entry.code &&
-            entry.code.toLowerCase().trim() === normalized
-          );
+        if (seen.has(normalized)) return;
+        seen.add(normalized);
+        list.push({
+          code,
+          accountNo: accountNo || null,
+          fundName: fundName || null,
+          impsBeneficiaryCode: impsBeneficiaryCode || null,
         });
-
-        if (!existing) {
-          list.push({
-            code,
-            accountNo: accountNo || null,
-            fundName: fundName || null,
-          });
-        } else if (typeof existing === "object") {
-          if (!existing.accountNo && accountNo) {
-            existing.accountNo = accountNo;
-          }
-          if (!existing.fundName && fundName) {
-            existing.fundName = fundName;
-          }
-        }
       };
 
-      // Process query results and update validEntries
+      const seenByKey = new Map<string, Set<string>>();
       amcCodeResult.rows.forEach((row: any) => {
-        if (row.merchantCode && row.subBillerCode && row.hasSplitSettlement) {
-          const key = `${row.merchantCode}-${row.subBillerCode}`;
-
-          // Build amcCodeMapping for backward compatibility
-          if (!amcCodeMapping[key]) {
-            amcCodeMapping[key] = {
-              merchantId: row.merchantCode,
-              subBillerId: row.subBillerCode,
-              amcCodes: [],
-              hasSplitSettlement: row.hasSplitSettlement,
-            };
-          }
-
-
-          // Add AMC code to mapping if it exists and not already present (case-insensitive)
-          if (row.amcCode) {
-            upsertAmcEntry(
-              amcCodeMapping[key].amcCodes,
-              row.amcCode,
-              row.accountNo,
-              row.fundName
-            );
-          }
-
-          // Update validEntries array - find all matching entries and update them
-          const matchingEntries = validEntries.filter(
-            (entry: any) =>
-              entry.merchantId === row.merchantCode &&
-              entry.subBillerId === row.subBillerCode
+        if (!row.merchantCode || !row.subBillerCode || !row.amcCode) return;
+        const key = `${row.merchantCode}-${row.subBillerCode}`;
+        if (!amcCodeMapping[key]) return;
+        if (!seenByKey.has(key)) seenByKey.set(key, new Set());
+        upsertAmcEntry(
+          amcCodeMapping[key].amcCodes,
+          seenByKey.get(key)!,
+          row.amcCode,
+          row.accountNo,
+          row.fundName,
+          row.impsBeneficiaryCode
+        );
+        (validEntryByKey.get(key) || []).forEach((entry: any) => {
+          if (!Array.isArray(entry.amcCodes)) entry.amcCodes = [];
+          if (!entry._amcSeen) entry._amcSeen = new Set<string>();
+          upsertAmcEntry(
+            entry.amcCodes,
+            entry._amcSeen,
+            row.amcCode,
+            row.accountNo,
+            row.fundName,
+            row.impsBeneficiaryCode
           );
+        });
+      });
 
-          // Update all matching entries
-          matchingEntries.forEach((matchingEntry: any) => {
-            // Set isAmcCodeExists to true if split settlement exists
-            matchingEntry.isAmcCodeExists = true;
-
-            // Add AMC code to validEntries if it exists and not already present (case-insensitive)
-            if (row.amcCode) {
-              if (!Array.isArray(matchingEntry.amcCodes)) {
-                matchingEntry.amcCodes = [];
-              }
-              upsertAmcEntry(
-                matchingEntry.amcCodes,
-                row.amcCode,
-                row.accountNo,
-                row.fundName
-              );
-            }
-          });
-        }
+      validEntries.forEach((entry: any) => {
+        if (entry._amcSeen) delete entry._amcSeen;
       });
 
       return {
@@ -700,7 +1370,7 @@ masterschema."merchantCategories" where status = true `);
         validEntries,
       };
     } catch (error: any) {
-      console.error("Error in getAmcCodeMappingAndValidate:", error);
+      console.error("Error in getAmcCodeMappingAndValidateTxnLevel:", error);
       return {
         status: "error",
         message: `Error fetching AMC code mapping: ${error.message}`,
@@ -867,8 +1537,6 @@ JOIN (
           }
         });
       }
-
-      if (!checkIsFalse) return { checkIsFalse };
 
       // ✅ Now add entries from oldTask that are not present in newTask
       const mergedData = [...newTask]; // Clone base array
