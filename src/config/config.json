@@ -1,29 +1,26 @@
 {
     "creds": {
-        "app-id": "recon-xoxo-engine",
+        "app-id": "recon-xoxo-cron-service",
         "api-key": "test"
     },
-    "reconXoxoEngine": {
+    "reconXoxoCronService": {
         "host": "http://localhost",
         "version": "api/v1",
-        "port": "4002",
-        "app-id": "recon-xoxo-engine",
+        "port": "4005",
+        "app-id": "recon-xoxo-cron-service",
         "api-key": "test",
         "serviceAccess": {
-            "user": "user"
-        }, 
-        "endpoint": {
-            "productList": "productList"
-        }
-    },
-    "masterCoreService": {
-        "version": "api/v1",
-        "port": "4001",
-        "serviceAccess": {
-            "user": "user"
+            "recon": "recon",
+            "fileRoute": "fileRoute",
+            "cron": "cron"
         },
         "endpoint": {
-            "userList": "userList"
+            "createDayToDayTask": "createDayToDayTask",
+            "transactionExceptions": "transactionExceptions",
+            "fetchAllCamsPayTransactions": "fetchAllCamsPayTransactions",
+            "InProgressToCaptured": "InProgressToCaptured",
+            "inProgressCronDirect": "inProgressCronDirect",
+            "inProgressCronNonDirect": "inProgressCronNonDirect"
         }
     }
 }
