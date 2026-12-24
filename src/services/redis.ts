@@ -36,8 +36,12 @@ export async function connectRedis() {
         console.log(`🔄 Redis: Reconnecting in ${delay}ms (attempt ${retries})`);
         return delay;
       },
-      // Add keep-alive to prevent idle connection closure
-      keepAlive: 30000, // 30 seconds
+      // node-redis forwards these to tls.connect(); @types/node TLS typings omit them.
+      // keepAlive is a boolean; the idle delay belongs on keepAliveInitialDelay.
+      ...({
+        keepAlive: true,
+        keepAliveInitialDelay: 30000,
+      } as object),
     },
     // Add ping interval to keep connection alive
     pingInterval: 30000, // Ping every 30 seconds
