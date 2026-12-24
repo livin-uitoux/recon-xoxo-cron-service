@@ -1,12 +1,12 @@
 /**
  * SQL for the CAMS settlement sync.
  *
- * Every statement is generated from SETTLEMENT_FIELDS so the seven fields can
- * never drift apart between the compare, the update and the history.
+ * Every statement is generated from the configured field list (CAMS_SYNC_FIELDS)
+ * so it can never drift apart between the compare, the update and the history.
  * Schema and table names are never taken from user input: they are checked
  * with isSafeIdentifier() and quoted by quoteIdent().
  */
-import { FieldKind, SETTLEMENT_FIELDS, isSafeIdentifier, quoteIdent } from "./camsSettlementSyncHelpers";
+import { FieldKind, FieldSpec, isSafeIdentifier, quoteIdent } from "./camsSettlementSyncHelpers";
 
 const PG_ARRAY: Record<FieldKind, string> = {
   text: "text[]",
@@ -14,13 +14,10 @@ const PG_ARRAY: Record<FieldKind, string> = {
   numeric: "numeric[]",
 };
 
-const FIELD_NAMES = SETTLEMENT_FIELDS.map((f) => f.name);
-
-/** $1 = refs (text[]), $2..$8 = the seven fields in SETTLEMENT_FIELDS order */
-const UNNEST_ARGS = ["$1::text[]"]
-  .concat(SETTLEMENT_FIELDS.map((f, i) => `$${i + 2}::${PG_ARRAY[f.kind]}`))
-  .join(", ");
-const UNNEST_ALIAS = ["ref"].concat(FIELD_NAMES).join(", ");
+/** $1 = refs (text[]), $2.. = the fields, in the configured order */
+const unnestArgs = (fields: FieldSpec[]) =>
+  ["$1::text[]"].concat(fields.map((f, i) => `$${i + 2}::${PG_ARRAY[f.kind]}`)).join(", ");
+const unnestAlias = (fields: FieldSpec[]) => ["ref"].concat(fields.map((f) => quoteIdent(f.name))).join(", ");
 
 const qualified = (schema: string, table: string) => `${quoteIdent(schema)}.${quoteIdent(table)}`;
 
@@ -36,35 +33,39 @@ const qualified = (schema: string, table: string) => `${quoteIdent(schema)}.${qu
 export const buildCandidatesSql = (
   schema: string,
   table: string,
+  fields: FieldSpec[],
   lockRows: boolean,
   casts: Record<string, string | null> = {}
 ): string => {
   const tbl = qualified(schema, table);
   // new values are rounded to the CAMS column's own precision first (see castFor), so "equal" means equal
+  const names = fields.map((f) => f.name);
   const castOf = (f: string) => {
     const c = casts[f];
     if (c && !/^(timestamp\(\d\)|numeric\(\d+,\d+\))$/.test(c)) throw new Error(`Unsafe cast for ${f}: ${c}`);
-    return c ? `i.${f}::${c} AS ${f}` : `i.${f}`;
+    return c ? `i.${quoteIdent(f)}::${c} AS ${quoteIdent(f)}` : `i.${quoteIdent(f)}`;
   };
-  const nSelect = ["i.ref"].concat(FIELD_NAMES.map(castOf)).join(", ");
-  const perField = FIELD_NAMES.map(
-    (f) =>
-      `  (t.${f} IS DISTINCT FROM COALESCE(n.${f}, t.${f})) AS c_${f},\n` +
-      `  t.${f}::text AS o_${f},\n` +
-      `  COALESCE(n.${f}, t.${f})::text AS n_${f}`
-  ).join(",\n");
-  const oldRow = FIELD_NAMES.map((f) => `t.${f}`).join(", ");
-  const newRow = FIELD_NAMES.map((f) => `COALESCE(n.${f}, t.${f})`).join(", ");
+  const nSelect = ["i.ref"].concat(names.map(castOf)).join(", ");
+  const perField = names.map((f) => {
+    const col = quoteIdent(f);
+    return (
+      `  (t.${col} IS DISTINCT FROM COALESCE(n.${col}, t.${col})) AS "c_${f}",\n` +
+      `  t.${col}::text AS "o_${f}",\n` +
+      `  COALESCE(n.${col}, t.${col})::text AS "n_${f}"`
+    );
+  }).join(",\n");
+  const oldRow = names.map((f) => `t.${quoteIdent(f)}`).join(", ");
+  const newRow = names.map((f) => `COALESCE(n.${quoteIdent(f)}, t.${quoteIdent(f)})`).join(", ");
 
   return `
 WITH n AS (
-  SELECT ${nSelect} FROM unnest(${UNNEST_ARGS}) AS i(${UNNEST_ALIAS})
+  SELECT ${nSelect} FROM unnest(${unnestArgs(fields)}) AS i(${unnestAlias(fields)})
 )
 SELECT t.camspay_ref_no AS ref,
 ${perField}
 FROM ${tbl} t
 JOIN n ON n.ref = t.camspay_ref_no
-WHERE (${oldRow}) IS DISTINCT FROM (${newRow})
+WHERE ROW(${oldRow}) IS DISTINCT FROM ROW(${newRow})
 ORDER BY t.camspay_ref_no
 ${lockRows ? "FOR UPDATE OF t" : ""}`;
 };
@@ -89,17 +90,35 @@ GROUP BY t.camspay_ref_no HAVING count(*) > 1`;
 
 /**
  * Step C, on the CAMS database, same transaction as step A.
- * Same parameter layout as step A, but $2..$8 are the NEW values.
- * Only the seven settlement columns are assigned.
+ * Same parameter layout as step A, but the field arrays are the NEW values.
+ * Only the configured settlement columns are assigned.
  */
-export const buildUpdateSql = (schema: string, table: string): string => {
-  const sets = FIELD_NAMES.map((f) => `${f} = c.${f}`).join(", ");
+export const buildUpdateSql = (schema: string, table: string, fields: FieldSpec[]): string => {
+  const sets = fields.map((f) => `${quoteIdent(f.name)} = c.${quoteIdent(f.name)}`).join(", ");
   return `
 UPDATE ${qualified(schema, table)} AS t
 SET ${sets}
-FROM unnest(${UNNEST_ARGS}) AS c(${UNNEST_ALIAS})
+FROM unnest(${unnestArgs(fields)}) AS c(${unnestAlias(fields)})
 WHERE t.camspay_ref_no = c.ref`;
 };
+
+/**
+ * missedRecordSync: CAMS rows where EVERY configured settlement column is NULL, one page in camspay_ref_no order.
+ * $1 last ref ('' for the first page), $2 limit, $3 windowStart, $4 windowEnd (created_date)
+ */
+export const buildMissedRefsSql = (schema: string, table: string, fields: FieldSpec[]): string =>
+  `SELECT t.camspay_ref_no AS ref FROM ${qualified(schema, table)} t
+WHERE t.camspay_ref_no > $1 AND t.created_date >= $3 AND t.created_date < $4
+  AND ${fields.map((f) => `t.${quoteIdent(f.name)} IS NULL`).join(" AND ")}
+ORDER BY t.camspay_ref_no
+LIMIT $2`;
+
+/** Tables (and partitions) of a schema named like the base name, or <base>_MMYYYY. $1 schema, $2 base name */
+export const MONTH_TABLES_SQL = `
+SELECT c.relname AS name
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')
+  AND (c.relname = $2 OR c.relname ~ ('^' || $2 || '_(0[1-9]|1[0-2])20[0-9]{2}$'))`;
 
 /** Column list for the information_schema check of a CAMS table. */
 export const COLUMN_INFO_SQL = `
@@ -112,168 +131,164 @@ WHERE table_schema = $1 AND table_name = $2
 // Tracker + report (the report database)
 // ---------------------------------------------------------------------------
 
-export const buildControlSql = (controlSchema: string) => {
+export const buildControlSql = (controlSchema: string, fields: FieldSpec[]) => {
   if (!isSafeIdentifier(controlSchema)) throw new Error(`Unsafe control schema: ${controlSchema}`);
-  const run = `${quoteIdent(controlSchema)}.cams_sync_run`;
-  const hist = `${quoteIdent(controlSchema)}.cams_sync_history`;
-  const log = `${quoteIdent(controlSchema)}.cams_sync_cron_log`;
-  const unsynced = `${quoteIdent(controlSchema)}.cams_sync_unsynced`;
+  const run = `${quoteIdent(controlSchema)}.${quoteIdent("camsSyncRun")}`;
+  const hist = `${quoteIdent(controlSchema)}.${quoteIdent("camsSyncHistory")}`;
+  const log = `${quoteIdent(controlSchema)}.${quoteIdent("camsSyncCronLog")}`;
+  const unsynced = `${quoteIdent(controlSchema)}.${quoteIdent("camsSyncUnsynced")}`;
 
   // Timestamps come back as text so the window and cursor round-trip exactly
   // (node-pg would turn a timestamp into a Date in the process time zone).
-  const RUN_COLUMNS = `run_id, run_type, run_date::text AS run_date,
-  window_start::text AS window_start, window_end::text AS window_end, end_camspay_ref_no,
-  status, last_created_date, last_camspay_ref_no,
-  rows_scanned, rows_changed, rows_missing, rows_invalid, rows_unmapped, rows_skipped_table,
-  batches, triggers`;
+  const RUN_COLUMNS = `"runId", "runType", "runDate"::text AS "runDate",
+  "windowStart"::text AS "windowStart", "windowEnd"::text AS "windowEnd",
+  "status", "lastCreatedDate", "lastCamspayRefNo", "lastSourceTable",
+  "rowsScanned", "rowsChanged", "rowsMissing", "rowsInvalid", "rowsUnmapped", "rowsSkippedTable",
+  "batches", "triggers"`;
 
+  // report columns keep their own names; the settlement ones are read as text and validated in code
   const REPORT_COLUMNS = `
   camspay_ref_no,
-  created_date::text AS created_date_text,
+  created_date::text AS "createdDateText",
   database_name, schema_name, table_name,
-  settlement_status, settlement_date, payout_status, payout_ref_no,
-  net_settlement_amount::text AS net_settlement_amount,
-  settled_date::text AS settled_date,
-  funding_mode`;
+  ${fields.map((f) => `${quoteIdent(f.name)}::text AS ${quoteIdent(f.name)}`).join(", ")}`;
 
   const REPORT = `reportschema."reportTransactionsNonDirect"`;
 
   return {
-    // ----- report paging: always by camspay_ref_no (unique, already indexed). No new index needed. -----
+    // ----- report paging: keyset on (camspay_ref_no, created_date), the report's existing index -----
 
-    /** BACKFILL first page. $1 end_camspay_ref_no, $2 limit */
-    backfillFirst: `
+    /** First page. $1 windowStart, $2 windowEnd, $3 limit */
+    pageFirst: `
 SELECT ${REPORT_COLUMNS} FROM ${REPORT}
-WHERE camspay_ref_no <= $1
-ORDER BY camspay_ref_no
-LIMIT $2`,
-
-    /** BACKFILL next page. $1 last ref, $2 end_camspay_ref_no, $3 limit */
-    backfillNext: `
-SELECT ${REPORT_COLUMNS} FROM ${REPORT}
-WHERE camspay_ref_no > $1 AND camspay_ref_no <= $2
-ORDER BY camspay_ref_no
+WHERE camspay_ref_no IS NOT NULL AND created_date >= $1 AND created_date < $2
+ORDER BY camspay_ref_no, created_date
 LIMIT $3`,
 
-    /**
-     * WEEKLY first page. $1 window_start, $2 window_end, $3 limit.
-     * Walks the existing (camspay_ref_no, created_date) index in order and filters created_date inside it.
-     */
-    weeklyFirst: `
+    /** Next page. $1 windowStart, $2 windowEnd, $3 last ref, $4 last created_date, $5 limit */
+    pageNext: `
 SELECT ${REPORT_COLUMNS} FROM ${REPORT}
-WHERE created_date >= $1 AND created_date < $2
-ORDER BY camspay_ref_no
-LIMIT $3`,
+WHERE (camspay_ref_no, created_date) > ($3, $4)
+  AND created_date >= $1 AND created_date < $2
+ORDER BY camspay_ref_no, created_date
+LIMIT $5`,
 
-    /** WEEKLY next page. $1 window_start, $2 window_end, $3 last ref, $4 limit */
-    weeklyNext: `
+    /** missedRecordSync: the report rows of some refs. $1 refs. Uses the existing camspay_ref_no index. */
+    reportByRefs: `
 SELECT ${REPORT_COLUMNS} FROM ${REPORT}
-WHERE created_date >= $1 AND created_date < $2
-  AND camspay_ref_no > $3
-ORDER BY camspay_ref_no
-LIMIT $4`,
-
-    /** Highest camspay_ref_no in the report (uses the unique index). Used as the end point of a BACKFILL. */
-    maxRef: `SELECT max(camspay_ref_no) AS max_ref FROM ${REPORT}`,
+WHERE camspay_ref_no = ANY($1::text[])
+ORDER BY created_date`,
 
     // ----- runs -----
 
-    getOpenRun: `SELECT ${RUN_COLUMNS} FROM ${run} WHERE status = 'OPEN' ORDER BY run_id LIMIT 1`,
+    /** The open scheduled run (BACKFILL or WEEKLY). */
+    getOpenRun: `SELECT ${RUN_COLUMNS} FROM ${run} WHERE "status" = 'OPEN' AND "runType" IN ('BACKFILL', 'WEEKLY') LIMIT 1`,
+
+    /** $1 runType (CUSTOM or MISSED). The oldest open one. */
+    getOpenRunOfType: `SELECT ${RUN_COLUMNS} FROM ${run} WHERE "status" = 'OPEN' AND "runType" = $1 ORDER BY "runId" LIMIT 1`,
+
+    getRunById: `SELECT ${RUN_COLUMNS} FROM ${run} WHERE "runId" = $1::bigint`,
+
+    /** $1 windowStart, $2 windowEnd. An unfinished CUSTOM run for the same dates is continued, not duplicated. */
+    findOpenCustomRun: `
+SELECT ${RUN_COLUMNS} FROM ${run}
+WHERE "status" = 'OPEN' AND "runType" = 'CUSTOM' AND "windowStart" = $1::timestamp AND "windowEnd" = $2::timestamp
+LIMIT 1`,
 
     /** Has a BACKFILL run ever been created (open or completed)? */
-    backfillExists: `SELECT 1 FROM ${run} WHERE run_type = 'BACKFILL' LIMIT 1`,
+    backfillExists: `SELECT 1 FROM ${run} WHERE "runType" = 'BACKFILL' LIMIT 1`,
 
-    /** $1 run_date. Used to stay quiet once this Sunday's WEEKLY run already exists. */
-    weeklyExistsForDate: `SELECT 1 FROM ${run} WHERE run_type = 'WEEKLY' AND run_date = $1::date`,
+    /** $1 date. A BACKFILL or WEEKLY run on or after the last scheduled Sunday covers it. CUSTOM and MISSED do not. */
+    runExistsSince: `SELECT 1 FROM ${run} WHERE "runDate" >= $1::date AND "runType" IN ('BACKFILL', 'WEEKLY') LIMIT 1`,
 
-    /** $1 run_date, $2 end_camspay_ref_no. Zero rows = a BACKFILL for that date already exists. */
-    openBackfill: `
-INSERT INTO ${run} (run_type, run_date, end_camspay_ref_no)
-VALUES ('BACKFILL', $1, $2)
-ON CONFLICT (run_type, run_date) DO NOTHING
+    /** One row when the latest completed WEEKLY run has no MISSED run started after it. */
+    missedRunDue: `
+SELECT 1
+FROM (SELECT max("closedAt") AS closed FROM ${run} WHERE "runType" = 'WEEKLY' AND "status" = 'COMPLETED') w
+WHERE w.closed IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM ${run} WHERE "runType" = 'MISSED' AND "startedAt" >= w.closed)`,
+
+    /** $1 runType, $2 runDate, $3 windowStart, $4 windowEnd. Zero rows = that run already exists. */
+    openRun: `
+INSERT INTO ${run} ("runType", "runDate", "windowStart", "windowEnd")
+VALUES ($1, $2, $3, $4)
+ON CONFLICT DO NOTHING
 RETURNING ${RUN_COLUMNS}`,
 
-    /** $1 run_date, $2 window_start, $3 window_end. Zero rows = a WEEKLY for that date already exists. */
-    openWeekly: `
-INSERT INTO ${run} (run_type, run_date, window_start, window_end)
-VALUES ('WEEKLY', $1, $2, $3)
-ON CONFLICT (run_type, run_date) DO NOTHING
-RETURNING ${RUN_COLUMNS}`,
+    touchTrigger: `UPDATE ${run} SET "triggers" = "triggers" + 1, "updatedAt" = now() WHERE "runId" = $1`,
 
-    touchTrigger: `UPDATE ${run} SET triggers = triggers + 1, updated_at = now() WHERE run_id = $1`,
-
-    /** $1 run_id, $2 last_created_date, $3 last_ref, $4 scanned, $5 changed, $6 missing, $7 invalid, $8 unmapped, $9 skipped_table */
+    /** $1 runId, $2 lastCreatedDate, $3 lastRef, $4 scanned, $5 changed, $6 missing, $7 invalid, $8 unmapped, $9 skippedTable, $10 lastSourceTable (MISSED) */
     saveCursor: `
 UPDATE ${run}
-SET last_created_date = $2, last_camspay_ref_no = $3,
-    rows_scanned = rows_scanned + $4, rows_changed = rows_changed + $5,
-    rows_missing = rows_missing + $6, rows_invalid = rows_invalid + $7,
-    rows_unmapped = rows_unmapped + $8, rows_skipped_table = rows_skipped_table + $9,
-    batches = batches + 1, updated_at = now()
-WHERE run_id = $1 AND status = 'OPEN'`,
+SET "lastCreatedDate" = $2, "lastCamspayRefNo" = $3, "lastSourceTable" = $10,
+    "rowsScanned" = "rowsScanned" + $4, "rowsChanged" = "rowsChanged" + $5,
+    "rowsMissing" = "rowsMissing" + $6, "rowsInvalid" = "rowsInvalid" + $7,
+    "rowsUnmapped" = "rowsUnmapped" + $8, "rowsSkippedTable" = "rowsSkippedTable" + $9,
+    "batches" = "batches" + 1, "updatedAt" = now()
+WHERE "runId" = $1 AND "status" = 'OPEN'`,
 
-    /** rows_changed is recomputed from history, so it is exact even if a batch was redone after a crash. */
+    /** rowsChanged is recomputed from history, so it is exact even if a batch was redone after a crash. */
     closeRun: `
 UPDATE ${run}
-SET status = 'COMPLETED', closed_at = now(), updated_at = now(),
-    rows_changed = (
-      SELECT count(DISTINCT (source_database, source_table, camspay_ref_no))
-      FROM ${hist} WHERE run_id = $1)
-WHERE run_id = $1 AND status = 'OPEN'
+SET "status" = 'COMPLETED', "closedAt" = now(), "updatedAt" = now(),
+    "rowsChanged" = (
+      SELECT count(DISTINCT ("sourceDatabase", "sourceTable", "camspayRefNo"))
+      FROM ${hist} WHERE "runId" = $1)
+WHERE "runId" = $1 AND "status" = 'OPEN'
 RETURNING ${RUN_COLUMNS}`,
 
     // ----- history -----
 
     /**
-     * $1 run_id, $2 source_database, $3 source_schema, $4 source_table,
+     * $1 runId, $2 sourceDatabase, $3 sourceSchema, $4 sourceTable,
      * $5 refs, $6 field names, $7 old values, $8 new values (parallel text[]).
      * Upsert: if the batch is redone after a crash the row is refreshed with
      * the latest old/new values instead of failing or duplicating.
      */
     insertHistory: `
 INSERT INTO ${hist}
-  (run_id, source_database, source_schema, source_table, camspay_ref_no, field_name, old_value, new_value)
+  ("runId", "sourceDatabase", "sourceSchema", "sourceTable", "camspayRefNo", "fieldName", "oldValue", "newValue")
 SELECT $1::bigint, $2, $3, $4, h.ref, h.field, h.ov, h.nv
 FROM unnest($5::text[], $6::text[], $7::text[], $8::text[]) AS h(ref, field, ov, nv)
-ON CONFLICT ON CONSTRAINT uq_cams_sync_history
-DO UPDATE SET old_value = EXCLUDED.old_value, new_value = EXCLUDED.new_value, changed_at = now()`,
+ON CONFLICT ON CONSTRAINT "uqCamsSyncHistory"
+DO UPDATE SET "oldValue" = EXCLUDED."oldValue", "newValue" = EXCLUDED."newValue", "changedAt" = now()`,
 
     // ----- report rows that could not be synced (listed in the warning email) -----
 
-    /** $1 run_id, $2 refs, $3 reasons, $4 databases, $5 schemas, $6 tables, $7 details. Redone batches add nothing twice. */
+    /** $1 runId, $2 refs, $3 reasons, $4 databases, $5 schemas, $6 tables, $7 details. Redone batches add nothing twice. */
     insertUnsynced: `
-INSERT INTO ${unsynced} (run_id, camspay_ref_no, reason, database_name, schema_name, table_name, detail)
+INSERT INTO ${unsynced} ("runId", "camspayRefNo", "reason", "databaseName", "schemaName", "tableName", "detail")
 SELECT $1::bigint, u.ref, u.reason, u.db, u.sch, u.tbl, u.detail
 FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) AS u(ref, reason, db, sch, tbl, detail)
-ON CONFLICT ON CONSTRAINT uq_cams_sync_unsynced DO NOTHING`,
+ON CONFLICT ON CONSTRAINT "uqCamsSyncUnsynced" DO NOTHING`,
 
-    /** $1 run_id. Counts per reason for the mail text. */
-    unsyncedCounts: `SELECT reason, count(*)::bigint AS n FROM ${unsynced} WHERE run_id = $1::bigint GROUP BY reason ORDER BY reason`,
+    /** $1 runId. Counts per reason for the mail text. */
+    unsyncedCounts: `SELECT "reason", count(*)::bigint AS n FROM ${unsynced} WHERE "runId" = $1::bigint GROUP BY "reason" ORDER BY "reason"`,
 
-    /** $1 run_id, $2 rows per reason. A capped sample per reason for the CSV attachment. */
+    /** $1 runId, $2 rows per reason. A capped sample per reason for the CSV attachment. */
     unsyncedSample: `
-SELECT camspay_ref_no, reason, database_name, schema_name, table_name, detail
+SELECT "camspayRefNo", "reason", "databaseName", "schemaName", "tableName", "detail"
 FROM (
-  SELECT u.*, row_number() OVER (PARTITION BY reason ORDER BY camspay_ref_no) AS rn
-  FROM ${unsynced} u WHERE run_id = $1::bigint
+  SELECT u.*, row_number() OVER (PARTITION BY "reason" ORDER BY "camspayRefNo") AS rn
+  FROM ${unsynced} u WHERE "runId" = $1::bigint
 ) x
 WHERE rn <= $2::int
-ORDER BY reason, camspay_ref_no`,
+ORDER BY "reason", "camspayRefNo"`,
 
     // ----- cron log (one row per trigger that did real work) -----
 
     /** $1 details json. Returns the new id. */
-    logStart: `INSERT INTO ${log} (details) VALUES ($1::jsonb) RETURNING id`,
+    logStart: `INSERT INTO ${log} ("details") VALUES ($1::jsonb) RETURNING "id"`,
 
-    /** $1 id, $2 run_id (or null), $3 result, $4 message, $5 details json */
+    /** $1 id, $2 runId (or null), $3 result, $4 message, $5 details json */
     logFinish: `
 UPDATE ${log}
-SET run_id = $2::bigint, ended_at = now(), result = $3, message = $4, details = $5::jsonb
-WHERE id = $1::bigint`,
+SET "runId" = $2::bigint, "endedAt" = now(), "result" = $3, "message" = $4, "details" = $5::jsonb
+WHERE "id" = $1::bigint`,
 
     /** One finished row in a single statement. $1 result, $2 message, $3 details json */
     logOneShot: `
-INSERT INTO ${log} (ended_at, result, message, details)
+INSERT INTO ${log} ("endedAt", "result", "message", "details")
 VALUES (now(), $1, $2, $3::jsonb)`,
 
     /**
@@ -282,11 +297,11 @@ VALUES (now(), $1, $2, $3::jsonb)`,
      */
     logCloseStale: `
 UPDATE ${log}
-SET result = 'FAILED', ended_at = now(),
-    message = 'Process stopped before finishing (found by a later trigger)'
-WHERE result = 'STARTED' AND ended_at IS NULL AND id <> $1::bigint`,
+SET "result" = 'FAILED', "endedAt" = now(),
+    "message" = 'Process stopped before finishing (found by a later trigger)'
+WHERE "result" = 'STARTED' AND "endedAt" IS NULL AND "id" <> $1::bigint`,
 
     /** Result of the most recent log row; used to write SKIPPED_* once, not every 10 minutes. */
-    logLastResult: `SELECT result FROM ${log} ORDER BY id DESC LIMIT 1`,
+    logLastResult: `SELECT "result" FROM ${log} ORDER BY "id" DESC LIMIT 1`,
   };
 };

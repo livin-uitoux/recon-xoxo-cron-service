@@ -4,26 +4,41 @@
  */
 
 // ---------------------------------------------------------------------------
-// The seven settlement fields and what the CAMS column must look like
+// Settlement fields: the list comes from the env CAMS_SYNC_FIELDS
 // ---------------------------------------------------------------------------
 
 export type FieldKind = "text" | "timestamp" | "numeric";
 
 export interface FieldSpec {
-  name: string;
+  name: string; // column name, the same on the report and on CAMS
   kind: FieldKind;
 }
 
-/** Order matters: it is the order of the SQL array parameters. */
-export const SETTLEMENT_FIELDS: FieldSpec[] = [
-  { name: "settlement_status", kind: "text" },
-  { name: "settlement_date", kind: "timestamp" }, // report: varchar, CAMS: timestamp
-  { name: "payout_status", kind: "text" },
-  { name: "payout_ref_no", kind: "text" },
-  { name: "net_settlement_amount", kind: "numeric" },
-  { name: "settled_date", kind: "timestamp" },
-  { name: "funding_mode", kind: "text" },
-];
+/** Names the SQL already uses for itself, so they cannot be settlement fields. */
+const RESERVED_NAMES = ["ref", "camspay_ref_no", "created_date", "database_name", "schema_name", "table_name"];
+const FIELD_NAME_RE = /^[a-z_][a-z0-9_]*$/;
+
+/**
+ * Parses CAMS_SYNC_FIELDS, "name:kind,name:kind,..." where kind is text, timestamp or numeric.
+ * There is no built-in list: a missing or wrong value throws, so the job never runs with a guess.
+ */
+export const parseSettlementFields = (value: string | undefined): FieldSpec[] => {
+  const items = String(value ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+  if (!items.length) throw new Error("CAMS_SYNC_FIELDS is not set (expected name:kind,name:kind,...)");
+  const seen = new Set<string>();
+  return items.map((item) => {
+    const [name, kind, extra] = item.split(":").map((v) => v.trim());
+    if (extra !== undefined || !FIELD_NAME_RE.test(name) || name.length > 60 || RESERVED_NAMES.includes(name)) {
+      throw new Error(`CAMS_SYNC_FIELDS: bad field "${item}"`);
+    }
+    if (kind !== "text" && kind !== "timestamp" && kind !== "numeric") {
+      throw new Error(`CAMS_SYNC_FIELDS: "${item}" needs a kind: text, timestamp or numeric`);
+    }
+    if (seen.has(name)) throw new Error(`CAMS_SYNC_FIELDS: "${name}" is listed twice`);
+    seen.add(name);
+    return { name, kind };
+  });
+};
 
 const TEXT_TYPES = ["character varying", "text", "character"];
 const TIMESTAMP_TYPES = ["timestamp without time zone"];
@@ -78,69 +93,110 @@ export const nonBlank = (value: unknown): string | null => {
 };
 
 // ---------------------------------------------------------------------------
-// settlement_date: report is varchar(50), CAMS is a timestamp
+// Dates: every "timestamp" field is written to CAMS as YYYY-MM-DD HH:mm:ss
 // ---------------------------------------------------------------------------
 
-const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?$/;
+// optional fraction (dropped) and time zone suffix: Z, +00:00, +0530, +05
+const ISO_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}(?::?\d{2})?)?)?$/i;
 // DD/MM/YYYY or DD-MM-YYYY (day first, as used elsewhere in this codebase)
 const DMY_RE = /^(\d{2})[\/-](\d{2})[\/-](\d{4})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/;
+// DD-Mon-YYYY, e.g. 28-Aug-2026 12:30:00
+const DMONY_RE = /^(\d{1,2})[- ]([A-Za-z]{3})[- ](\d{4})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?$/;
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
-const buildTimestamp = (
-  y: string,
-  mo: string,
-  d: string,
-  h?: string,
-  mi?: string,
-  s?: string,
-  frac?: string
-): string | null => {
+const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+
+const formatUtc = (d: Date): string =>
+  `${pad(d.getUTCFullYear(), 4)}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ` +
+  `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+
+/** The parts as a UTC Date, or null if they are not a real date and time (31 Feb, hour 24, ...). */
+const buildDate = (y: string, mo: string | number, d: string, h?: string, mi?: string, s?: string): Date | null => {
   const year = Number(y), month = Number(mo), day = Number(d);
-  const hour = h === undefined ? 0 : Number(h);
-  const min = mi === undefined ? 0 : Number(mi);
-  const sec = s === undefined ? 0 : Number(s);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
-  if (hour > 23 || min > 59 || sec > 59) return null;
-  // reject 31 Feb, 29 Feb in a non-leap year, etc.
-  const probe = new Date(Date.UTC(year, month - 1, day));
-  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
-    return null;
-  }
-  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
-  const base = `${pad(year, 4)}-${pad(month)}-${pad(day)} ${pad(hour)}:${pad(min)}:${pad(sec)}`;
-  return frac ? `${base}.${frac}` : base;
+  const hour = Number(h ?? 0), min = Number(mi ?? 0), sec = Number(s ?? 0);
+  if (year < 1900 || month < 1 || month > 12 || day < 1 || hour > 23 || min > 59 || sec > 59) return null;
+  const date = new Date(Date.UTC(year, month - 1, day, hour, min, sec));
+  return date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? date : null;
 };
 
 /**
- * Parses the report's settlement_date text into 'YYYY-MM-DD HH:mm:ss[.ffffff]'
- * (wall clock, no time zone conversion). Returns null if it is not a valid
- * date in one of the accepted formats:
- *   YYYY-MM-DD, YYYY-MM-DD HH:mm[:ss[.f]]  (also with 'T')
- *   DD/MM/YYYY, DD-MM-YYYY, optionally followed by HH:mm[:ss]
- * Anything else (including values with a time zone suffix) is reported as
- * invalid instead of being guessed.
+ * Parses a report date into 'YYYY-MM-DD HH:mm:ss'. Returns null if it is not a valid date in one of
+ * the accepted formats:
+ *   YYYY-MM-DD, YYYY-MM-DD HH:mm[:ss[.f]]   (also with 'T', Z or an offset)
+ *   DD-Mon-YYYY, DD/MM/YYYY, DD-MM-YYYY     (optionally followed by HH:mm[:ss])
+ * A date without a time gets 00:00:00. Fractions of a second are dropped.
+ * By default the digits are kept as written and Z / offset is ignored; with
+ * CAMS_SYNC_CONVERT_OFFSET_TO_IST=true the instant is converted to IST first.
  */
-export const parseSettlementDate = (text: string): string | null => {
+export const parseSettlementDate = (
+  text: string,
+  convertOffsetToIst: boolean = process.env.CAMS_SYNC_CONVERT_OFFSET_TO_IST === "true"
+): string | null => {
   const s = text.trim();
   let m = ISO_RE.exec(s);
-  if (m) return buildTimestamp(m[1], m[2], m[3], m[4], m[5], m[6], m[7]);
+  if (m) {
+    const date = buildDate(m[1], m[2], m[3], m[4], m[5], m[6]);
+    if (!date) return null;
+    if (!m[7] || !convertOffsetToIst) return formatUtc(date);
+    const off = /^([+-])(\d{2}):?(\d{2})?$/.exec(m[7]); // no match = Z
+    const offMin = off ? (off[1] === "-" ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3] || 0)) : 0;
+    return formatUtc(new Date(date.getTime() + (330 - offMin) * 60000));
+  }
+  m = DMONY_RE.exec(s);
+  if (m) {
+    const date = buildDate(m[3], MONTHS.indexOf(m[2].toLowerCase()) + 1, m[1], m[4], m[5], m[6]);
+    return date ? formatUtc(date) : null;
+  }
   m = DMY_RE.exec(s);
-  if (m) return buildTimestamp(m[3], m[2], m[1], m[4], m[5], m[6]);
+  if (m) {
+    const date = buildDate(m[3], m[2], m[1], m[4], m[5], m[6]);
+    return date ? formatUtc(date) : null;
+  }
   return null;
+};
+
+// ---------------------------------------------------------------------------
+// Amounts
+// ---------------------------------------------------------------------------
+
+export interface NumericLimit {
+  precision: number;
+  scale: number;
+}
+
+const AMOUNT_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
+
+/**
+ * Returns the amount as plain decimal text, or null if it is not a plain number ("abc", "1,200", "NaN", "1e5")
+ * or is too large for a numeric(precision, scale) CAMS column. Either would otherwise fail the whole batch.
+ */
+export const parseAmount = (text: string, limit?: NumericLimit | null): string | null => {
+  const s = text.trim();
+  if (!AMOUNT_RE.test(s)) return null;
+  if (limit) {
+    const [whole, fraction = ""] = s.replace(/^[+-]/, "").split(".");
+    const digits = whole.replace(/^0+/, "");
+    const maxDigits = limit.precision - limit.scale;
+    if (digits.length > maxDigits) return null;
+    // 999.999 rounds up to 1000.00 in a numeric(5,2) column, which overflows too
+    const roundsUp =
+      digits.length === maxDigits &&
+      /^9*$/.test(digits) &&
+      /^9*$/.test(fraction.slice(0, limit.scale).padEnd(limit.scale, "0")) &&
+      Number(fraction.charAt(limit.scale) || "0") >= 5;
+    if (roundsUp) return null;
+  }
+  return s;
 };
 
 // ---------------------------------------------------------------------------
 // Normalising one report row for one CAMS table
 // ---------------------------------------------------------------------------
 
+/** camspay_ref_no plus one text value per configured settlement field. */
 export interface ReportRow {
   camspay_ref_no: string;
-  settlement_status: string | null;
-  settlement_date: string | null; // varchar on the report
-  payout_status: string | null;
-  payout_ref_no: string | null;
-  net_settlement_amount: string | null; // selected as ::text
-  settled_date: string | null; // selected as ::text
-  funding_mode: string | null;
+  [field: string]: string | null;
 }
 
 export type NormalisedValues = Record<string, string | null>;
@@ -154,47 +210,55 @@ export interface NormalisedRow {
 /** column name -> max length of the CAMS varchar column (absent = unlimited) */
 export type MaxLengths = Record<string, number | null | undefined>;
 
+/** column name -> precision/scale of the CAMS numeric column (absent = unlimited) */
+export type NumericLimits = Record<string, NumericLimit | null | undefined>;
+
 /**
- * Applies the blank rule, parses settlement_date, and guards against values
- * that would not fit the CAMS column. A field that is invalid is set to null
- * (so CAMS keeps its value) and listed in invalidFields; the other fields of
- * the row are still synced.
+ * Applies the blank rule, converts dates, validates amounts and guards against text that would not
+ * fit the CAMS column. An invalid field is set to null (so CAMS keeps its value) and listed in
+ * invalidFields; the other fields of the row, and the other rows of the batch, are still synced.
  */
-export const normaliseRow = (row: ReportRow, maxLengths: MaxLengths): NormalisedRow => {
+export const normaliseRow = (
+  row: ReportRow,
+  fields: FieldSpec[],
+  maxLengths: MaxLengths,
+  numericLimits: NumericLimits = {}
+): NormalisedRow => {
   const values: NormalisedValues = {};
   const invalidFields: string[] = [];
 
-  for (const field of SETTLEMENT_FIELDS) {
-    const raw = nonBlank((row as any)[field.name]);
-    if (raw === null) {
-      values[field.name] = null;
-      continue;
+  for (const { name, kind } of fields) {
+    const raw = nonBlank(row[name]);
+    let value = raw;
+    if (raw !== null) {
+      if (kind === "timestamp") value = parseSettlementDate(raw);
+      else if (kind === "numeric") value = parseAmount(raw, numericLimits[name]);
+      else if (maxLengths[name] && raw.length > (maxLengths[name] as number)) value = null;
+      if (value === null) invalidFields.push(name);
     }
-
-    if (field.name === "settlement_date") {
-      const parsed = parseSettlementDate(raw);
-      if (parsed === null) {
-        values[field.name] = null;
-        invalidFields.push(field.name);
-      } else {
-        values[field.name] = parsed;
-      }
-      continue;
-    }
-
-    if (field.kind === "text") {
-      const max = maxLengths[field.name];
-      if (max && raw.length > max) {
-        values[field.name] = null;
-        invalidFields.push(field.name);
-        continue;
-      }
-    }
-
-    values[field.name] = raw;
+    values[name] = value;
   }
 
   return { ref: row.camspay_ref_no, values, invalidFields };
+};
+
+/**
+ * One entry per ref. The rows must come oldest created_date first: for each field the newest value that
+ * is not blank (and not invalid) wins, the same result as applying the rows one after the other.
+ */
+export const mergeByRef = (rows: NormalisedRow[]): NormalisedRow[] => {
+  const byRef = new Map<string, NormalisedRow>();
+  for (const row of rows) {
+    const seen = byRef.get(row.ref);
+    if (!seen) {
+      byRef.set(row.ref, { ...row, values: { ...row.values } });
+      continue;
+    }
+    for (const [name, value] of Object.entries(row.values)) {
+      if (value !== null) seen.values[name] = value;
+    }
+  }
+  return Array.from(byRef.values());
 };
 
 // ---------------------------------------------------------------------------
@@ -294,19 +358,59 @@ export interface RunWindow {
  * midnight (today - windowDays) up to midnight tomorrow, so all of today is
  * included. Fixed when the run opens, so resumes see exactly the same rows.
  */
-export const computeWindow = (now: Date, windowDays: number): RunWindow => {
+export const computeWindow = (now: Date, windowDays: number, runDate: string = istDate(now)): RunWindow => ({
+  // runDate is earlier than today when a missed Sunday is caught up: the window then starts from that Sunday
+  runDate,
+  windowStart: `${addDays(runDate, -windowDays)} 00:00:00`,
+  windowEnd: `${addDays(istDate(now), 1)} 00:00:00`,
+});
+
+/** First run: created_date in the last 'months' months, up to and including today. */
+export const computeBackfillWindow = (now: Date, months: number): RunWindow => {
   const today = istDate(now);
   return {
     runDate: today,
-    windowStart: `${addDays(today, -windowDays)} 00:00:00`,
+    windowStart: `${subtractMonths(today, months)} 00:00:00`,
     windowEnd: `${addDays(today, 1)} 00:00:00`,
   };
 };
 
-/** True on the run day (default Sunday) from the run hour (default 02:00 IST). */
-export const isRunWindowOpen = (now: Date, runDay = 0, runHour = 2): boolean => {
+/** A real calendar date written as YYYY-MM-DD. */
+export const isIsoDay = (value: string): boolean =>
+  /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(value)) && addDays(value, 0) === value;
+
+/** from_created_date / to_created_date of a customised run: both days are included. */
+export const computeCustomWindow = (now: Date, from: string, to: string): RunWindow => {
+  if (!isIsoDay(from) || !isIsoDay(to) || from > to) {
+    throw new Error("from_created_date and to_created_date must be YYYY-MM-DD, with from not after to");
+  }
+  return { runDate: istDate(now), windowStart: `${from} 00:00:00`, windowEnd: `${addDays(to, 1)} 00:00:00` };
+};
+
+/** Is the month of a <name>_MMYYYY table inside [windowStart, windowEnd)? */
+export const isMonthTableInWindow = (table: string, windowStart: string, windowEnd: string): boolean => {
+  const p = parseMonthTable(table);
+  if (!p) return false;
+  const month = `${p.year}-${p.month}`;
+  return month >= windowStart.slice(0, 7) && month <= addDays(windowEnd.slice(0, 10), -1).slice(0, 7);
+};
+
+/**
+ * IST date of the most recent scheduled weekly run (default Sunday 02:00) that is already due.
+ * If no run exists from that date on, the run was missed or could not start, and is opened now.
+ */
+export const lastScheduledRunDate = (now: Date, runDay = 0, runHour = 2): string => {
   const p = istParts(now);
-  return p.weekday === runDay && p.hour >= runHour;
+  let back = (p.weekday - runDay + 7) % 7;
+  if (back === 0 && p.hour < runHour) back = 7;
+  return addDays(p.date, -back);
+};
+
+/** Same day-of-month, 'months' earlier; 29 Feb and 31st clamp to the end of the shorter month. */
+export const subtractMonths = (day: string, months: number): string => {
+  const [y, m, d] = day.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(y, m - months, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m - 1 - months, Math.min(d, lastDay))).toISOString().slice(0, 10);
 };
 
 // ---------------------------------------------------------------------------
